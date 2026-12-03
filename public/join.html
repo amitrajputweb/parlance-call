@@ -30,14 +30,16 @@
     .btn-danger { background: var(--red); color: #fff; width: 100%; }
     .btn-hold { background: var(--green); color: #fff; width: 100%; padding: 18px; font-size: 16px; }
     .btn-hold.rec { background: var(--red); }
-    .log { display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
+    .btn-mini { background: #EFF6FF; color: var(--blue); padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .log { display: flex; flex-direction: column; gap: 10px; max-height: 44vh; overflow-y: auto; }
     .bubble { padding: 12px; border-radius: 12px; border: 1px solid var(--border); background: #F8FAFC; }
     .bubble.peer { background: #EFF6FF; border-color: #BFDBFE; }
-    .bubble .meta { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    .bubble .meta { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
     .bubble .main { font-size: 16px; font-weight: 600; line-height: 1.35; }
     .bubble .orig { font-size: 12px; color: var(--muted); margin-top: 4px; }
     .composer { display: flex; gap: 8px; }
     input[type="text"] { flex: 1; padding: 12px; border: 1px solid var(--border); border-radius: 12px; font-size: 15px; }
+    .hint { font-size: 12px; color: var(--muted); text-align: center; margin-top: 6px; }
     .hidden { display: none; }
   </style>
 </head>
@@ -47,7 +49,7 @@
       <div class="row">
         <div>
           <h1>Parlance Call</h1>
-          <p class="sub" id="langSummary">Connecting to live translator room…</p>
+          <p class="sub" id="langSummary">Ready to join live translated call</p>
         </div>
         <span class="badge" id="statusBadge">Standby</span>
       </div>
@@ -55,7 +57,7 @@
 
     <div class="card" id="joinCard">
       <p class="sub" style="margin-bottom:12px;">
-        Speak in your language. Parlance translates your voice in real time for the caller and speaks their reply in your language.
+        Tap below to enable audio &amp; join the live translated call. Speak in your language — the caller hears it in theirs, and you hear their reply in yours.
       </p>
       <button class="btn-primary" id="joinBtn">Join Translated Call</button>
     </div>
@@ -64,6 +66,7 @@
       <div class="log" id="transcriptLog"></div>
       <div style="height:12px;"></div>
       <button class="btn-hold" id="talkBtn">Tap to Speak</button>
+      <div class="hint" id="micHint">Tap once to speak, tap again to send translated voice</div>
       <div style="height:10px;"></div>
       <form class="composer" id="textForm">
         <input type="text" id="textInput" placeholder="Or type a message to speak…" autocomplete="off" />
@@ -88,6 +91,7 @@
       const activeCard = document.getElementById("activeCard");
       const joinBtn = document.getElementById("joinBtn");
       const talkBtn = document.getElementById("talkBtn");
+      const micHint = document.getElementById("micHint");
       const leaveBtn = document.getElementById("leaveBtn");
       const textForm = document.getElementById("textForm");
       const textInput = document.getElementById("textInput");
@@ -96,6 +100,8 @@
       langSummary.textContent = "You speak: " + myLang.toUpperCase() + "  ↔  Caller speaks: " + peerLang.toUpperCase();
 
       let ws = null;
+      let shouldReconnect = false;
+      let keepaliveTimer = null;
       let audioCtx = null;
       let mediaStream = null;
       let processor = null;
@@ -107,28 +113,16 @@
         statusBadge.className = "badge" + (kind ? " " + kind : "");
       }
 
-      function addBubble(isPeer, mainText, originalText, metaText) {
-        const div = document.createElement("div");
-        div.className = "bubble" + (isPeer ? " peer" : "");
-
-        const meta = document.createElement("div");
-        meta.className = "meta";
-        meta.textContent = metaText;
-
-        const main = document.createElement("div");
-        main.className = "main";
-        main.textContent = mainText;
-
-        div.appendChild(meta);
-        div.appendChild(main);
-
-        if (originalText && originalText !== mainText) {
-          const orig = document.createElement("div");
-          orig.className = "orig";
-          orig.textContent = originalText;
-          div.appendChild(orig);
+      function unlockMobileSpeech() {
+        // iOS Safari requires speechSynthesis to be triggered once inside a direct user tap
+        if ("speechSynthesis" in window) {
+          try {
+            window.speechSynthesis.cancel();
+            const primer = new SpeechSynthesisUtterance(" ");
+            primer.volume = 0;
+            window.speechSynthesis.speak(primer);
+          } catch (_) {}
         }
-        transcriptLog.prepend(div);
       }
 
       function speakLocal(text, langCode) {
@@ -144,6 +138,43 @@
           u.lang = localeMap[langCode] || langCode || "en-US";
           window.speechSynthesis.speak(u);
         } catch (_) {}
+      }
+
+      function addBubble(isPeer, mainText, originalText, metaText, speakLang) {
+        const div = document.createElement("div");
+        div.className = "bubble" + (isPeer ? " peer" : "");
+
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = metaText;
+        meta.appendChild(labelSpan);
+
+        if (isPeer && mainText) {
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.className = "btn-mini";
+          playBtn.textContent = "Play";
+          playBtn.addEventListener("click", function () {
+            speakLocal(mainText, speakLang);
+          });
+          meta.appendChild(playBtn);
+        }
+
+        const main = document.createElement("div");
+        main.className = "main";
+        main.textContent = mainText;
+
+        div.appendChild(meta);
+        div.appendChild(main);
+
+        if (originalText && originalText !== mainText) {
+          const orig = document.createElement("div");
+          orig.className = "orig";
+          orig.textContent = originalText;
+          div.appendChild(orig);
+        }
+        transcriptLog.prepend(div);
       }
 
       function encodeWav(float32Samples, sampleRate) {
@@ -181,7 +212,7 @@
         return btoa(binary);
       }
 
-      async function joinCall() {
+      function openSocket() {
         if (!roomId) {
           setStatus("Invalid room link", "err");
           return;
@@ -191,30 +222,56 @@
         const wsUrl = proto + "//" + window.location.host + "/ws/room/" + encodeURIComponent(roomId) +
           "?role=guest&myLang=" + encodeURIComponent(myLang) + "&peerLang=" + encodeURIComponent(peerLang);
         ws = new WebSocket(wsUrl);
+
         ws.onopen = function () {
-          setStatus("Connected", "live");
+          setStatus("Waiting for Caller…", "");
           joinCard.classList.add("hidden");
           activeCard.classList.remove("hidden");
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = setInterval(function () {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "ping" }));
+            }
+          }, 15000);
         };
+
         ws.onmessage = function (ev) {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === "turn") {
+            if (msg.type === "peer_joined") {
+              setStatus("Caller Connected", "live");
+            } else if (msg.type === "peer_left") {
+              setStatus("Caller Reconnecting…", "");
+            } else if (msg.type === "turn") {
               const fromCaller = msg.speaker !== "guest";
               if (fromCaller) {
-                addBubble(true, msg.translatedText || "", msg.originalText || "", "Caller (" + (msg.targetLang || myLang) + ")");
-                speakLocal(msg.translatedText, msg.targetLang || myLang);
+                const lang = msg.targetLang || myLang;
+                addBubble(true, msg.translatedText || "", msg.originalText || "", "Caller (" + lang.toUpperCase() + ")", lang);
+                speakLocal(msg.translatedText, lang);
               } else {
-                addBubble(false, msg.originalText || "", "Sent as: " + (msg.translatedText || ""), "You");
+                addBubble(false, msg.originalText || "", "Sent as (" + (msg.targetLang || peerLang).toUpperCase() + "): " + (msg.translatedText || ""), "You", msg.targetLang || peerLang);
               }
             } else if (msg.type === "error") {
               setStatus(msg.message || "Error", "err");
             }
           } catch (_) {}
         };
+
         ws.onclose = function () {
-          setStatus("Disconnected", "");
+          clearInterval(keepaliveTimer);
+          if (shouldReconnect) {
+            setStatus("Reconnecting…", "");
+            setTimeout(openSocket, 1500);
+          } else {
+            setStatus("Ended", "");
+          }
         };
+      }
+
+      async function joinCall() {
+        unlockMobileSpeech();
+        shouldReconnect = true;
+        openSocket();
       }
 
       async function toggleSpeak() {
@@ -223,6 +280,7 @@
           try {
             mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
             audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === "suspended") await audioCtx.resume();
             const source = audioCtx.createMediaStreamSource(mediaStream);
             processor = audioCtx.createScriptProcessor(4096, 1, 1);
             recordedChunks = [];
@@ -233,8 +291,9 @@
             source.connect(processor);
             processor.connect(audioCtx.destination);
             isRecording = true;
-            talkBtn.textContent = "Tap to Send Voice";
+            talkBtn.textContent = "Listening… Tap to Send";
             talkBtn.classList.add("rec");
+            micHint.textContent = "Speak now, then tap the red button to send";
           } catch (e) {
             setStatus("Mic permission denied", "err");
           }
@@ -242,6 +301,7 @@
           isRecording = false;
           talkBtn.textContent = "Tap to Speak";
           talkBtn.classList.remove("rec");
+          micHint.textContent = "Translating & sending…";
           const sr = audioCtx ? audioCtx.sampleRate : 48000;
           if (processor) processor.disconnect();
           if (audioCtx) audioCtx.close();
@@ -258,12 +318,17 @@
             const wavB64 = encodeWav(merged, sr);
             ws.send(JSON.stringify({ type: "audio", audioBase64: wavB64 }));
           }
+          setTimeout(function () {
+            micHint.textContent = "Tap once to speak, tap again to send translated voice";
+          }, 1200);
         }
       }
 
       joinBtn.addEventListener("click", joinCall);
       talkBtn.addEventListener("click", toggleSpeak);
       leaveBtn.addEventListener("click", function () {
+        shouldReconnect = false;
+        clearInterval(keepaliveTimer);
         if (ws) ws.close();
         activeCard.classList.add("hidden");
         joinCard.classList.remove("hidden");

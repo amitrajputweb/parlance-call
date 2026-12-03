@@ -468,12 +468,21 @@ function sendJson(ws, obj) {
 
 function handleRoomSocket(ws, roomId, params) {
   const role = params.get("role") === "guest" ? "guest" : "host";
+  const paramMyLang = params.get("myLang");
+  const paramPeerLang = params.get("peerLang");
+  const inferredHostLang = role === "host"
+    ? sanitizeLang(paramMyLang, "hi")
+    : sanitizeLang(paramPeerLang, "hi");
+  const inferredGuestLang = role === "host"
+    ? sanitizeLang(paramPeerLang, "en")
+    : sanitizeLang(paramMyLang, "en");
+
   let room = rooms.get(roomId);
   if (!room) {
     room = {
       roomId,
-      hostLang: sanitizeLang(params.get("myLang"), "hi"),
-      guestLang: sanitizeLang(params.get("peerLang"), "en"),
+      hostLang: inferredHostLang,
+      guestLang: inferredGuestLang,
       publicBaseUrl: (process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, ""),
       hostWs: null,
       guestWs: null,
@@ -486,19 +495,38 @@ function handleRoomSocket(ws, roomId, params) {
   }
 
   if (role === "host") {
-    if (params.get("myLang")) room.hostLang = sanitizeLang(params.get("myLang"), room.hostLang);
-    if (params.get("peerLang")) room.guestLang = sanitizeLang(params.get("peerLang"), room.guestLang);
+    if (paramMyLang) room.hostLang = sanitizeLang(paramMyLang, room.hostLang);
+    if (paramPeerLang) room.guestLang = sanitizeLang(paramPeerLang, room.guestLang);
     room.hostWs = ws;
   } else {
+    if (paramMyLang) room.guestLang = sanitizeLang(paramMyLang, room.guestLang);
+    if (paramPeerLang) room.hostLang = sanitizeLang(paramPeerLang, room.hostLang);
     room.guestWs = ws;
-    sendJson(room.hostWs, { type: "peer_joined", role: "guest" });
   }
 
   sendJson(ws, { type: "ready", roomId, role, hostLang: room.hostLang, guestLang: room.guestLang });
 
+  // Notify both sides if both are now connected (handles host returning from WhatsApp share)
+  if (room.hostWs && room.hostWs.readyState === 1 && room.guestWs && room.guestWs.readyState === 1) {
+    sendJson(room.hostWs, { type: "peer_joined", role: "guest" });
+    sendJson(room.guestWs, { type: "peer_joined", role: "host" });
+  } else if (role === "host" && room.twilioWs && room.twilioWs.readyState === 1) {
+    sendJson(room.hostWs, { type: "peer_joined", role: "phone" });
+  }
+
+  const pingInterval = setInterval(() => {
+    if (ws.readyState === 1) {
+      try { ws.ping(); } catch {}
+    }
+  }, 20000);
+
   ws.on("message", async (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
+      if (msg.type === "ping") {
+        sendJson(ws, { type: "pong" });
+        return;
+      }
       if (msg.type !== "audio" && msg.type !== "text") return;
 
       const sourceLang = role === "host" ? room.hostLang : room.guestLang;
@@ -535,7 +563,11 @@ function handleRoomSocket(ws, roomId, params) {
   });
 
   ws.on("close", () => {
-    if (role === "host" && room.hostWs === ws) room.hostWs = null;
+    clearInterval(pingInterval);
+    if (role === "host" && room.hostWs === ws) {
+      room.hostWs = null;
+      sendJson(room.guestWs, { type: "peer_left", role: "host" });
+    }
     if (role === "guest" && room.guestWs === ws) {
       room.guestWs = null;
       sendJson(room.hostWs, { type: "peer_left", role: "guest" });
