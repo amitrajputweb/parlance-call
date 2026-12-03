@@ -1,0 +1,629 @@
+import "dotenv/config";
+import crypto from "crypto";
+import express from "express";
+import http from "http";
+import path from "path";
+import { fileURLToPath } from "url";
+import { WebSocketServer } from "ws";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 8080);
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const BRIDGE_ACCESS_TOKEN = (process.env.BRIDGE_ACCESS_TOKEN || "").trim();
+const TWILIO_ACCOUNT_SID = (process.env.TWILIO_ACCOUNT_SID || "").trim();
+const TWILIO_AUTH_TOKEN = (process.env.TWILIO_AUTH_TOKEN || "").trim();
+const TWILIO_PHONE_NUMBER = (process.env.TWILIO_PHONE_NUMBER || "").trim();
+
+const ALLOWED_LANGS = new Set([
+  "auto", "en", "simple-en", "hi", "hinglish", "es", "fr", "de", "ja", "ko",
+  "zh", "ar", "pt", "it", "ru", "tr", "nl", "pl", "sv", "vi", "th", "id",
+  "uk", "el", "he", "bn", "ta", "ur", "sw"
+]);
+
+const TWILIO_SAY_LANG = {
+  en: "en-US", "simple-en": "en-US", hi: "hi-IN", hinglish: "en-IN",
+  es: "es-ES", fr: "fr-FR", de: "de-DE", ja: "ja-JP", ko: "ko-KR",
+  zh: "zh-CN", ar: "ar-SA", pt: "pt-BR", it: "it-IT", ru: "ru-RU",
+  tr: "tr-TR", nl: "nl-NL", pl: "pl-PL", sv: "sv-SE", vi: "vi-VN",
+  th: "th-TH", id: "id-ID", uk: "uk-UA", el: "el-GR", he: "he-IL",
+  bn: "bn-IN", ta: "ta-IN", ur: "ur-PK", sw: "sw-KE"
+};
+
+const PREFERRED_GEMINI_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-flash-latest"
+];
+let cachedGeminiModel = null;
+
+// Active call rooms: roomId -> { hostLang, guestLang, hostWs, guestWs, twilioWs, twilioStreamSid, twilioCallSid, createdAt }
+const rooms = new Map();
+
+const app = express();
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "12mb" }));
+app.use(express.urlencoded({ extended: false }));
+
+function sanitizeLang(code, fallback = "en") {
+  const c = String(code || "").trim().toLowerCase();
+  return ALLOWED_LANGS.has(c) ? c : fallback;
+}
+
+function isValidRoomId(id) {
+  return /^[a-f0-9]{12}$/i.test(String(id || ""));
+}
+
+function isValidE164(phone) {
+  return /^\+[1-9]\d{6,14}$/.test(String(phone || "").trim());
+}
+
+function escapeXml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function getPublicBaseUrl(req) {
+  const envUrl = (process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (envUrl) return envUrl;
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
+  const host = req.headers["x-forwarded-host"] || req.get("host");
+  return `${proto}://${host}`;
+}
+
+function requireAccessToken(req, res, next) {
+  if (!BRIDGE_ACCESS_TOKEN) return next();
+  const provided = String(req.headers["x-parlance-token"] || "").trim();
+  if (!provided) return res.status(401).json({ error: "Missing X-Parlance-Token header" });
+  const a = Buffer.from(provided);
+  const b = Buffer.from(BRIDGE_ACCESS_TOKEN);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(403).json({ error: "Invalid access token" });
+  }
+  next();
+}
+
+function verifyTwilioSignature(req) {
+  if (!TWILIO_AUTH_TOKEN) return true;
+  const sig = String(req.headers["x-twilio-signature"] || "");
+  if (!sig) return false;
+  const fullUrl = `${getPublicBaseUrl(req)}${req.originalUrl}`;
+  const params = req.body && typeof req.body === "object" ? req.body : {};
+  const sortedKeys = Object.keys(params).sort();
+  let data = fullUrl;
+  for (const k of sortedKeys) {
+    data += k + String(params[k] ?? "");
+  }
+  const expected = crypto.createHmac("sha1", TWILIO_AUTH_TOKEN).update(data).digest("base64");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// MARK: - Gemini Translation Helper (Auto-discovers active Flash model)
+
+async function discoverFlashModels() {
+  if (!GEMINI_API_KEY) return [];
+  try {
+    const resp = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+      headers: { "x-goog-api-key": GEMINI_API_KEY }
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json();
+    const list = (json.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+      .map((m) => String(m.name || "").replace(/^models\//, ""))
+      .filter((n) => {
+        const l = n.toLowerCase();
+        return l.includes("gemini") && l.includes("flash") && !l.includes("image") && !l.includes("tts") && !l.includes("2.0") && !l.includes("1.5");
+      });
+    return list.sort((a, b) => {
+      const ap = a.includes("preview") || a.includes("exp");
+      const bp = b.includes("preview") || b.includes("exp");
+      if (ap !== bp) return ap ? 1 : -1;
+      return b.localeCompare(a);
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function translateWithGemini({ audioBase64, textInput, sourceLang, targetLang }) {
+  if (!GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not configured on the Call Bridge server.");
+  }
+  const modeRule = targetLang === "hinglish"
+    ? "Write natural conversational spoken Hindi in clean Roman script mixed with everyday English words."
+    : targetLang === "simple-en"
+      ? "Write short, clear sentences using simple everyday English words."
+      : `Translate naturally into language code "${targetLang}".`;
+
+  const prompt = [
+    "You are Parlance, a real-time phone call interpreter.",
+    `Source language hint: ${sourceLang}. Target language: ${targetLang}.`,
+    audioBase64
+      ? "Transcribe the spoken audio into transcript (if silence/noise only, return empty strings) and translate it into translatedText."
+      : "Copy the text into transcript and translate it into translatedText.",
+    modeRule,
+    "Return ONLY valid JSON: {\"transcript\":\"...\",\"translatedText\":\"...\"}."
+  ].join("\n") + (textInput ? `\nText:\n${textInput}` : "");
+
+  const parts = [];
+  if (audioBase64) {
+    parts.push({ inlineData: { mimeType: "audio/wav", data: audioBase64 } });
+  }
+  parts.push({ text: prompt });
+
+  const body = {
+    contents: [{ parts }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          transcript: { type: "STRING" },
+          translatedText: { type: "STRING" }
+        },
+        required: ["transcript", "translatedText"]
+      }
+    }
+  };
+
+  const candidates = [];
+  if (cachedGeminiModel) candidates.push(cachedGeminiModel);
+  const discovered = cachedGeminiModel ? [] : await discoverFlashModels();
+  for (const m of [...discovered, ...PREFERRED_GEMINI_MODELS]) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+
+  let lastErr = null;
+  for (const model of candidates) {
+    const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+      },
+      body: JSON.stringify(body)
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      const parsed = JSON.parse(rawText);
+      cachedGeminiModel = model;
+      return {
+        transcript: String(parsed.transcript || "").trim(),
+        translatedText: String(parsed.translatedText || "").trim()
+      };
+    }
+    const errText = await resp.text();
+    lastErr = new Error(errText);
+    if (resp.status === 401 || resp.status === 403) throw lastErr;
+  }
+  throw lastErr || new Error("Gemini translation failed.");
+}
+
+// MARK: - Pure JS G.711 mu-law <-> PCM16 WAV helpers for Twilio Media Streams
+
+function mulawByteToPcm16(uVal) {
+  let u = (~uVal) & 0xff;
+  const sign = u & 0x80;
+  const exponent = (u >> 4) & 0x07;
+  const mantissa = u & 0x0f;
+  let sample = ((mantissa << 3) + 0x84) << exponent;
+  sample -= 0x84;
+  return sign ? -sample : sample;
+}
+
+function mulawBuffersToWav16kBase64(buffers) {
+  const combined = Buffer.concat(buffers);
+  const sampleCount8k = combined.length;
+  const pcm16k = Buffer.alloc(sampleCount8k * 4); // 2x upsample (8k -> 16k), 2 bytes per sample
+  for (let i = 0; i < sampleCount8k; i++) {
+    const s0 = mulawByteToPcm16(combined[i]);
+    const s1 = i + 1 < sampleCount8k ? mulawByteToPcm16(combined[i + 1]) : s0;
+    const mid = (s0 + s1) >> 1;
+    pcm16k.writeInt16LE(s0, i * 4);
+    pcm16k.writeInt16LE(mid, i * 4 + 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcm16k.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(16000, 24);
+  header.writeUInt32LE(32000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcm16k.length, 40);
+  return Buffer.concat([header, pcm16k]).toString("base64");
+}
+
+function computeMulawRms(buf) {
+  if (!buf || buf.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const s = mulawByteToPcm16(buf[i]) / 32768;
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / buf.length);
+}
+
+async function speakIntoTwilioCall(room, translatedText, targetLang, publicBaseUrl) {
+  if (!room.twilioCallSid || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
+  const sayLang = TWILIO_SAY_LANG[targetLang] || "en-US";
+  const wsBase = publicBaseUrl.replace(/^http/i, "ws");
+  const streamUrl = `${wsBase}/ws/twilio-media/${room.roomId}`;
+  const twiml = `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<Response>` +
+    `<Say language="${escapeXml(sayLang)}">${escapeXml(translatedText)}</Say>` +
+    `<Connect><Stream url="${escapeXml(streamUrl)}" /></Connect>` +
+    `</Response>`;
+
+  const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+  const params = new URLSearchParams({ Twiml: twiml });
+  await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(TWILIO_ACCOUNT_SID)}/Calls/${encodeURIComponent(room.twilioCallSid)}.json`, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${auth}`,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: params.toString()
+  });
+}
+
+// MARK: - HTTP Routes
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    geminiConfigured: Boolean(GEMINI_API_KEY),
+    twilioConfigured: Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_PHONE_NUMBER)
+  });
+});
+
+// Option 2: Create a Free Internet Link Call Room
+app.post("/api/calls/room", requireAccessToken, (req, res) => {
+  const hostLang = sanitizeLang(req.body?.hostLang, "hi");
+  const guestLang = sanitizeLang(req.body?.guestLang, "en");
+  const roomId = crypto.randomBytes(6).toString("hex");
+  const baseUrl = getPublicBaseUrl(req);
+  rooms.set(roomId, {
+    roomId,
+    hostLang,
+    guestLang,
+    publicBaseUrl: baseUrl,
+    hostWs: null,
+    guestWs: null,
+    twilioWs: null,
+    twilioStreamSid: null,
+    twilioCallSid: null,
+    createdAt: Date.now()
+  });
+  const joinUrl = `${baseUrl}/join/${roomId}?hostLang=${encodeURIComponent(hostLang)}&guestLang=${encodeURIComponent(guestLang)}`;
+  res.json({ roomId, joinUrl, hostLang, guestLang });
+});
+
+// Serve Zero-Install Browser Guest Call Page
+app.get("/join/:roomId", (req, res) => {
+  if (!isValidRoomId(req.params.roomId)) {
+    return res.status(400).send("Invalid Parlance call link.");
+  }
+  res.sendFile(path.join(__dirname, "public", "join.html"));
+});
+
+// Option 1: Start a Real Outgoing Phone Call via Twilio Programmable Voice
+app.post("/api/calls/outbound", requireAccessToken, async (req, res) => {
+  try {
+    if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !TWILIO_PHONE_NUMBER) {
+      return res.status(400).json({
+        error: "Twilio is not configured on the Call Bridge server. Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_PHONE_NUMBER."
+      });
+    }
+    const toNumber = String(req.body?.to || "").trim();
+    if (!isValidE164(toNumber)) {
+      return res.status(400).json({ error: "Enter a valid phone number with country code (e.g. +919876543210)." });
+    }
+    const hostLang = sanitizeLang(req.body?.hostLang, "hi");
+    const guestLang = sanitizeLang(req.body?.guestLang, "en");
+    const roomId = crypto.randomBytes(6).toString("hex");
+    const baseUrl = getPublicBaseUrl(req);
+
+    rooms.set(roomId, {
+      roomId,
+      hostLang,
+      guestLang,
+      publicBaseUrl: baseUrl,
+      hostWs: null,
+      guestWs: null,
+      twilioWs: null,
+      twilioStreamSid: null,
+      twilioCallSid: null,
+      createdAt: Date.now()
+    });
+
+    const twimlUrl = `${baseUrl}/api/twilio/twiml?roomId=${encodeURIComponent(roomId)}`;
+    const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+    const form = new URLSearchParams({
+      To: toNumber,
+      From: TWILIO_PHONE_NUMBER,
+      Url: twimlUrl,
+      Method: "POST"
+    });
+
+    const twilioResp = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(TWILIO_ACCOUNT_SID)}/Calls.json`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: form.toString()
+      }
+    );
+
+    const twilioJson = await twilioResp.json();
+    if (!twilioResp.ok) {
+      rooms.delete(roomId);
+      return res.status(twilioResp.status).json({ error: twilioJson?.message || "Twilio call failed." });
+    }
+
+    const room = rooms.get(roomId);
+    if (room) room.twilioCallSid = twilioJson.sid;
+
+    res.json({
+      roomId,
+      callSid: twilioJson.sid,
+      status: twilioJson.status || "queued",
+      hostLang,
+      guestLang
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Outbound call failed." });
+  }
+});
+
+app.post("/api/calls/hangup", requireAccessToken, async (req, res) => {
+  const roomId = String(req.body?.roomId || "");
+  if (!isValidRoomId(roomId)) return res.status(400).json({ error: "Invalid roomId" });
+  const room = rooms.get(roomId);
+  if (room?.twilioCallSid && TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN) {
+    const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+    await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(TWILIO_ACCOUNT_SID)}/Calls/${encodeURIComponent(room.twilioCallSid)}.json`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({ Status: "completed" }).toString()
+      }
+    ).catch(() => {});
+  }
+  rooms.delete(roomId);
+  res.json({ ok: true });
+});
+
+app.post("/api/twilio/twiml", (req, res) => {
+  if (!verifyTwilioSignature(req)) {
+    return res.status(403).send("Invalid Twilio signature");
+  }
+  const roomId = String(req.query.roomId || "");
+  if (!isValidRoomId(roomId)) {
+    return res.status(400).type("text/xml").send("<Response><Hangup/></Response>");
+  }
+  const baseUrl = getPublicBaseUrl(req);
+  const wsBase = baseUrl.replace(/^http/i, "ws");
+  const streamUrl = `${wsBase}/ws/twilio-media/${roomId}`;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<Response>` +
+    `<Say>Connected with Parlance live voice translator.</Say>` +
+    `<Connect><Stream url="${escapeXml(streamUrl)}" /></Connect>` +
+    `</Response>`;
+  res.type("text/xml").send(xml);
+});
+
+// MARK: - WebSockets for Rooms & Twilio Media Streams
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+server.on("upgrade", (req, socket, head) => {
+  const urlObj = new URL(req.url, `http://${req.headers.host}`);
+  const roomMatch = urlObj.pathname.match(/^\/ws\/room\/([a-f0-9]{12})$/i);
+  const twilioMatch = urlObj.pathname.match(/^\/ws\/twilio-media\/([a-f0-9]{12})$/i);
+
+  if (!roomMatch && !twilioMatch) {
+    socket.destroy();
+    return;
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (roomMatch) {
+      handleRoomSocket(ws, roomMatch[1].toLowerCase(), urlObj.searchParams);
+    } else if (twilioMatch) {
+      handleTwilioMediaSocket(ws, twilioMatch[1].toLowerCase());
+    }
+  });
+});
+
+function sendJson(ws, obj) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function handleRoomSocket(ws, roomId, params) {
+  const role = params.get("role") === "guest" ? "guest" : "host";
+  let room = rooms.get(roomId);
+  if (!room) {
+    room = {
+      roomId,
+      hostLang: sanitizeLang(params.get("myLang"), "hi"),
+      guestLang: sanitizeLang(params.get("peerLang"), "en"),
+      publicBaseUrl: (process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, ""),
+      hostWs: null,
+      guestWs: null,
+      twilioWs: null,
+      twilioStreamSid: null,
+      twilioCallSid: null,
+      createdAt: Date.now()
+    };
+    rooms.set(roomId, room);
+  }
+
+  if (role === "host") {
+    if (params.get("myLang")) room.hostLang = sanitizeLang(params.get("myLang"), room.hostLang);
+    if (params.get("peerLang")) room.guestLang = sanitizeLang(params.get("peerLang"), room.guestLang);
+    room.hostWs = ws;
+  } else {
+    room.guestWs = ws;
+    sendJson(room.hostWs, { type: "peer_joined", role: "guest" });
+  }
+
+  sendJson(ws, { type: "ready", roomId, role, hostLang: room.hostLang, guestLang: room.guestLang });
+
+  ws.on("message", async (raw) => {
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg.type !== "audio" && msg.type !== "text") return;
+
+      const sourceLang = role === "host" ? room.hostLang : room.guestLang;
+      const targetLang = role === "host" ? room.guestLang : room.hostLang;
+
+      const result = await translateWithGemini({
+        audioBase64: msg.type === "audio" ? msg.audioBase64 : null,
+        textInput: msg.type === "text" ? msg.text : null,
+        sourceLang,
+        targetLang
+      });
+
+      if (!result.translatedText) return;
+
+      const payload = {
+        type: "turn",
+        speaker: role,
+        originalText: result.transcript,
+        translatedText: result.translatedText,
+        sourceLang,
+        targetLang
+      };
+
+      sendJson(room.hostWs, payload);
+      sendJson(room.guestWs, payload);
+
+      // If this room is bridged to a real Twilio phone call and Host spoke -> speak translated audio into the phone call!
+      if (role === "host" && room.twilioCallSid) {
+        await speakIntoTwilioCall(room, result.translatedText, targetLang, room.publicBaseUrl);
+      }
+    } catch (err) {
+      sendJson(ws, { type: "error", message: err?.message || "Translation failed" });
+    }
+  });
+
+  ws.on("close", () => {
+    if (role === "host" && room.hostWs === ws) room.hostWs = null;
+    if (role === "guest" && room.guestWs === ws) {
+      room.guestWs = null;
+      sendJson(room.hostWs, { type: "peer_left", role: "guest" });
+    }
+  });
+}
+
+function handleTwilioMediaSocket(ws, roomId) {
+  const room = rooms.get(roomId);
+  if (!room) {
+    ws.close();
+    return;
+  }
+  room.twilioWs = ws;
+  sendJson(room.hostWs, { type: "peer_joined", role: "phone" });
+
+  let vadBuffers = [];
+  let speaking = false;
+  let speechFrames = 0;
+  let silenceFrames = 0;
+
+  ws.on("message", async (raw) => {
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg.event === "start") {
+        room.twilioStreamSid = msg.start?.streamSid || null;
+      } else if (msg.event === "media" && msg.media?.payload) {
+        const chunk = Buffer.from(msg.media.payload, "base64");
+        const rms = computeMulawRms(chunk);
+        if (rms > 0.03) {
+          speaking = true;
+          speechFrames += 1;
+          silenceFrames = 0;
+          vadBuffers.push(chunk);
+        } else if (speaking) {
+          vadBuffers.push(chunk);
+          silenceFrames += 1;
+          // ~700ms silence or >8s utterance triggers translation
+          if (silenceFrames >= 35 || vadBuffers.length >= 400) {
+            const audioBuffers = vadBuffers;
+            const valid = speechFrames >= 8;
+            vadBuffers = [];
+            speaking = false;
+            speechFrames = 0;
+            silenceFrames = 0;
+
+            if (valid) {
+              const wavBase64 = mulawBuffersToWav16kBase64(audioBuffers);
+              const result = await translateWithGemini({
+                audioBase64: wavBase64,
+                textInput: null,
+                sourceLang: room.guestLang,
+                targetLang: room.hostLang
+              });
+              if (result.translatedText) {
+                sendJson(room.hostWs, {
+                  type: "turn",
+                  speaker: "phone",
+                  originalText: result.transcript,
+                  translatedText: result.translatedText,
+                  sourceLang: room.guestLang,
+                  targetLang: room.hostLang
+                });
+              }
+            }
+          }
+        }
+      } else if (msg.event === "stop") {
+        sendJson(room.hostWs, { type: "peer_left", role: "phone" });
+      }
+    } catch (_) {}
+  });
+
+  ws.on("close", () => {
+    if (room.twilioWs === ws) room.twilioWs = null;
+  });
+}
+
+// Cleanup stale rooms every 30 minutes
+setInterval(() => {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, r] of rooms.entries()) {
+    if (r.createdAt < cutoff && !r.hostWs && !r.guestWs && !r.twilioWs) {
+      rooms.delete(id);
+    }
+  }
+}, 30 * 60 * 1000);
+
+server.listen(PORT, () => {
+  console.log(`Parlance Call Bridge listening on port ${PORT}`);
+});
