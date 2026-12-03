@@ -32,13 +32,14 @@ const TWILIO_SAY_LANG = {
 };
 
 const PREFERRED_GEMINI_MODELS = [
-  "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
   "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
   "gemini-3.8-flash",
   "gemini-flash-latest"
 ];
 let cachedGeminiModel = null;
+let cachedSupportsThinkingZero = true;
 
 // Active call rooms: roomId -> { hostLang, guestLang, hostWs, guestWs, twilioWs, twilioStreamSid, twilioCallSid, createdAt }
 const rooms = new Map();
@@ -125,6 +126,9 @@ async function discoverFlashModels() {
         return l.includes("gemini") && l.includes("flash") && !l.includes("image") && !l.includes("tts") && !l.includes("2.0") && !l.includes("1.5");
       });
     return list.sort((a, b) => {
+      const aLite = a.includes("lite");
+      const bLite = b.includes("lite");
+      if (aLite !== bLite) return aLite ? -1 : 1;
       const ap = a.includes("preview") || a.includes("exp");
       const bp = b.includes("preview") || b.includes("exp");
       if (ap !== bp) return ap ? 1 : -1;
@@ -140,20 +144,20 @@ async function translateWithGemini({ audioBase64, textInput, sourceLang, targetL
     throw new Error("GEMINI_API_KEY is not configured on the Call Bridge server.");
   }
   const modeRule = targetLang === "hinglish"
-    ? "Write natural conversational spoken Hindi in clean Roman script mixed with everyday English words."
+    ? "Output natural conversational spoken Hindi in Roman script mixed with everyday English."
     : targetLang === "simple-en"
-      ? "Write short, clear sentences using simple everyday English words."
-      : `Translate naturally into language code "${targetLang}".`;
+      ? "Output short, simple everyday English."
+      : `Output natural spoken translation in language code "${targetLang}".`;
 
+  // Direct spoken-only output = zero JSON overhead, minimal output tokens, ultra-low latency
   const prompt = [
-    "You are Parlance, a real-time phone call interpreter.",
-    `Source language hint: ${sourceLang}. Target language: ${targetLang}.`,
-    audioBase64
-      ? "Transcribe the spoken audio into transcript (if silence/noise only, return empty strings) and translate it into translatedText."
-      : "Copy the text into transcript and translate it into translatedText.",
+    `Live phone interpreter (${sourceLang} -> ${targetLang}).`,
     modeRule,
-    "Return ONLY valid JSON: {\"transcript\":\"...\",\"translatedText\":\"...\"}."
-  ].join("\n") + (textInput ? `\nText:\n${textInput}` : "");
+    audioBase64
+      ? "Listen to the audio and reply ONLY with the spoken translation. If it is silence, breathing, or background noise, reply with exactly: SILENCE"
+      : `Translate this text and reply ONLY with the translation:\n${textInput}`,
+    "No quotes, no notes, no formatting."
+  ].join(" ");
 
   const parts = [];
   if (audioBase64) {
@@ -161,19 +165,18 @@ async function translateWithGemini({ audioBase64, textInput, sourceLang, targetL
   }
   parts.push({ text: prompt });
 
-  const body = {
-    contents: [{ parts }],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          transcript: { type: "STRING" },
-          translatedText: { type: "STRING" }
-        },
-        required: ["transcript", "translatedText"]
-      }
+  const buildBody = (withThinkingZero) => {
+    const generationConfig = {
+      maxOutputTokens: 160,
+      temperature: 0.2
+    };
+    if (withThinkingZero) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
     }
+    return {
+      contents: [{ parts }],
+      generationConfig
+    };
   };
 
   const candidates = [];
@@ -185,27 +188,37 @@ async function translateWithGemini({ audioBase64, textInput, sourceLang, targetL
 
   let lastErr = null;
   for (const model of candidates) {
-    const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
-      },
-      body: JSON.stringify(body)
-    });
-    if (resp.ok) {
-      const json = await resp.json();
-      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-      const parsed = JSON.parse(rawText);
-      cachedGeminiModel = model;
-      return {
-        transcript: String(parsed.transcript || "").trim(),
-        translatedText: String(parsed.translatedText || "").trim()
-      };
+    for (const tryZeroThinking of (cachedSupportsThinkingZero ? [true, false] : [false])) {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": GEMINI_API_KEY
+        },
+        body: JSON.stringify(buildBody(tryZeroThinking))
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        cachedGeminiModel = model;
+        cachedSupportsThinkingZero = tryZeroThinking;
+        if (!rawText || rawText.toUpperCase() === "SILENCE" || rawText === "." || rawText.length < 2) {
+          return { transcript: "", translatedText: "" };
+        }
+        return {
+          transcript: textInput ? String(textInput).trim() : "",
+          translatedText: rawText
+        };
+      }
+      const errText = await resp.text();
+      lastErr = new Error(errText);
+      if (resp.status === 401 || resp.status === 403) throw lastErr;
+      // If 400 was about thinkingConfig, retry same model without thinkingConfig
+      if (resp.status === 400 && tryZeroThinking && errText.toLowerCase().includes("thinking")) {
+        continue;
+      }
+      break;
     }
-    const errText = await resp.text();
-    lastErr = new Error(errText);
-    if (resp.status === 401 || resp.status === 403) throw lastErr;
   }
   throw lastErr || new Error("Gemini translation failed.");
 }
