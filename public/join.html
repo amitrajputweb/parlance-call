@@ -173,6 +173,28 @@
         voiceOrb.textContent = "🔊";
         stateLabel.textContent = "Caller speaking…";
 
+        let done = false;
+        let pollTimer = null;
+        let hardTimer = null;
+
+        const finish = function () {
+          if (done) return;
+          done = true;
+          clearInterval(pollTimer);
+          clearTimeout(hardTimer);
+          isPeerSpeaking = false;
+          voiceOrb.classList.remove("speaking");
+          voiceOrb.textContent = isMuted ? "🔇" : "🎙️";
+          stateLabel.textContent = isMuted ? "Muted" : "Listening continuously…";
+          // iOS Safari often suspends AudioContext while speechSynthesis runs — resume mic immediately
+          if (audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(function () {});
+          }
+          if (speechQueue.length > 0) {
+            setTimeout(playNextSpeech, 60);
+          }
+        };
+
         try {
           const u = new SpeechSynthesisUtterance(item.text);
           const localeMap = {
@@ -182,20 +204,21 @@
           };
           u.lang = localeMap[item.lang] || item.lang || "en-US";
           u.rate = 1.04;
-          const finish = function () {
-            isPeerSpeaking = false;
-            voiceOrb.classList.remove("speaking");
-            voiceOrb.textContent = isMuted ? "🔇" : "🎙️";
-            stateLabel.textContent = isMuted ? "Muted" : "Listening continuously…";
-            if (speechQueue.length > 0) {
-              playNextSpeech();
-            }
-          };
           u.onend = finish;
           u.onerror = finish;
           window.speechSynthesis.speak(u);
+
+          // iOS Safari WebKit workaround: onend frequently never fires, so poll & enforce max duration
+          const startedAt = Date.now();
+          const maxMs = Math.max(2800, Math.min(12000, item.text.length * 105 + 1500));
+          hardTimer = setTimeout(finish, maxMs);
+          pollTimer = setInterval(function () {
+            if (Date.now() - startedAt > 700 && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+              finish();
+            }
+          }, 250);
         } catch (_) {
-          isPeerSpeaking = false;
+          finish();
         }
       }
 
@@ -247,6 +270,32 @@
         return btoa(binary);
       }
 
+      let currentSampleRate = 48000;
+
+      function flushVadBuffer(force) {
+        if (vadChunks.length === 0) return;
+        const chunksToSend = vadChunks;
+        const isValidSpeech = force || vadSpeechFrames >= 3;
+        vadChunks = [];
+        vadActive = false;
+        vadSpeechFrames = 0;
+        vadSilenceFrames = 0;
+        voiceOrb.classList.remove("listening-voice");
+
+        if (isValidSpeech && ws && ws.readyState === WebSocket.OPEN) {
+          const wavB64 = encodeWav16k(chunksToSend, currentSampleRate);
+          ws.send(JSON.stringify({ type: "audio", audioBase64: wavB64 }));
+          if (!isPeerSpeaking && !isMuted) {
+            stateLabel.textContent = "Translating…";
+            setTimeout(function () {
+              if (!isPeerSpeaking && !isMuted && stateLabel.textContent === "Translating…") {
+                stateLabel.textContent = "Listening continuously…";
+              }
+            }, 900);
+          }
+        }
+      }
+
       async function startContinuousMic() {
         mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -254,16 +303,21 @@
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === "suspended") await audioCtx.resume();
         const source = audioCtx.createMediaStreamSource(mediaStream);
-        // 2048 samples @ 48kHz ~= 42ms per frame -> 10 silence frames ~= 420ms fast flush!
+        // 2048 samples @ 48kHz ~= 42ms per frame -> 9 silence frames ~= 380ms fast flush!
         processor = audioCtx.createScriptProcessor(2048, 1, 1);
-        const sampleRate = audioCtx.sampleRate || 48000;
+        currentSampleRate = audioCtx.sampleRate || 48000;
 
         processor.onaudioprocess = function (e) {
+          // Keep output silent to prevent any WebAudio speaker feedback loop
+          const out = e.outputBuffer.getChannelData(0);
+          out.fill(0);
+
           if (isMuted || isPeerSpeaking || !ws || ws.readyState !== WebSocket.OPEN) {
             vadChunks = [];
             vadActive = false;
             vadSpeechFrames = 0;
             vadSilenceFrames = 0;
+            voiceOrb.classList.remove("listening-voice");
             return;
           }
           const input = e.inputBuffer.getChannelData(0);
@@ -271,7 +325,7 @@
           for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
           const rms = Math.sqrt(sumSq / input.length);
 
-          if (rms > 0.024) {
+          if (rms > 0.014) {
             if (!vadActive) {
               vadActive = true;
               vadChunks = [];
@@ -282,23 +336,15 @@
             vadSpeechFrames += 1;
             vadSilenceFrames = 0;
             vadChunks.push(new Float32Array(input));
+            // Also flush continuous non-stop speech every ~3.5s so there is zero waiting for dead silence
+            if (vadChunks.length >= 85) {
+              flushVadBuffer(false);
+            }
           } else if (vadActive) {
             vadChunks.push(new Float32Array(input));
             vadSilenceFrames += 1;
-            // Flush quickly after ~450ms pause OR max ~4.5s continuous phrase for zero-lag streaming
-            if (vadSilenceFrames >= 10 || vadChunks.length >= 105) {
-              const chunksToSend = vadChunks;
-              const isValidSpeech = vadSpeechFrames >= 4;
-              vadChunks = [];
-              vadActive = false;
-              vadSpeechFrames = 0;
-              vadSilenceFrames = 0;
-              voiceOrb.classList.remove("listening-voice");
-
-              if (isValidSpeech) {
-                const wavB64 = encodeWav16k(chunksToSend, sampleRate);
-                ws.send(JSON.stringify({ type: "audio", audioBase64: wavB64 }));
-              }
+            if (vadSilenceFrames >= 9 || vadChunks.length >= 85) {
+              flushVadBuffer(false);
             }
           }
         };
@@ -306,6 +352,15 @@
         source.connect(processor);
         processor.connect(audioCtx.destination);
       }
+
+      voiceOrb.addEventListener("click", function () {
+        if (audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().catch(function () {});
+        }
+        if (vadChunks.length > 0 && !isMuted && !isPeerSpeaking) {
+          flushVadBuffer(true);
+        }
+      });
 
       function stopMic() {
         try { if (processor) processor.disconnect(); } catch (_) {}

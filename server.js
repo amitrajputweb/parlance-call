@@ -199,15 +199,21 @@ async function translateWithGemini({ audioBase64, textInput, sourceLang, targetL
       });
       if (resp.ok) {
         const json = await resp.json();
-        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        const rawText = (json?.candidates?.[0]?.content?.parts || [])
+          .filter((p) => !p.thought && typeof p.text === "string")
+          .map((p) => p.text)
+          .join(" ")
+          .trim();
         cachedGeminiModel = model;
         cachedSupportsThinkingZero = tryZeroThinking;
-        if (!rawText || rawText.toUpperCase() === "SILENCE" || rawText === "." || rawText.length < 2) {
+        const cleaned = rawText.replace(/^["'`]+|["'`]+$/g, "").trim();
+        const upper = cleaned.toUpperCase();
+        if (!cleaned || upper === "SILENCE" || upper === "[SILENCE]" || upper === "(SILENCE)" || cleaned === ".") {
           return { transcript: "", translatedText: "" };
         }
         return {
           transcript: textInput ? String(textInput).trim() : "",
-          translatedText: rawText
+          translatedText: cleaned
         };
       }
       const errText = await resp.text();
@@ -276,16 +282,11 @@ function computeMulawRms(buf) {
 async function speakIntoTwilioCall(room, translatedText, targetLang, publicBaseUrl) {
   if (!room.twilioCallSid || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
   const sayLang = TWILIO_SAY_LANG[targetLang] || "en-US";
-  const wsBase = publicBaseUrl.replace(/^http/i, "ws");
-  const streamUrl = `${wsBase}/ws/twilio-media/${room.roomId}`;
-  const twiml = `<?xml version="1.0" encoding="UTF-8"?>` +
-    `<Response>` +
-    `<Say language="${escapeXml(sayLang)}">${escapeXml(translatedText)}</Say>` +
-    `<Connect><Stream url="${escapeXml(streamUrl)}" /></Connect>` +
-    `</Response>`;
+  room.pendingSay = { text: translatedText, lang: sayLang };
+  const speakUrl = `${publicBaseUrl}/api/twilio/speak?roomId=${encodeURIComponent(room.roomId)}&t=${Date.now()}`;
 
   const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
-  const params = new URLSearchParams({ Twiml: twiml });
+  const params = new URLSearchParams({ Url: speakUrl });
   await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(TWILIO_ACCOUNT_SID)}/Calls/${encodeURIComponent(room.twilioCallSid)}.json`, {
     method: "POST",
     headers: {
@@ -371,8 +372,7 @@ app.post("/api/calls/outbound", requireAccessToken, async (req, res) => {
     const form = new URLSearchParams({
       To: toNumber,
       From: TWILIO_PHONE_NUMBER,
-      Url: twimlUrl,
-      Method: "POST"
+      Url: twimlUrl
     });
 
     const twilioResp = await fetch(
@@ -390,7 +390,11 @@ app.post("/api/calls/outbound", requireAccessToken, async (req, res) => {
     const twilioJson = await twilioResp.json();
     if (!twilioResp.ok) {
       rooms.delete(roomId);
-      return res.status(twilioResp.status).json({ error: twilioJson?.message || "Twilio call failed." });
+      let errMsg = twilioJson?.message || "Twilio call failed.";
+      if (errMsg.toLowerCase().includes("limited parameter") || errMsg.toLowerCase().includes("disallowed parameter")) {
+        errMsg = "Twilio Free Trial restricts custom live-translation calls. Click 'Upgrade' in Twilio Console to unlock real phone calls, or switch to Free Link Call (100% free).";
+      }
+      return res.status(twilioResp.status).json({ error: errMsg });
     }
 
     const room = rooms.get(roomId);
@@ -444,6 +448,32 @@ app.post("/api/twilio/twiml", (req, res) => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>` +
     `<Response>` +
     `<Say>Connected with Parlance live voice translator.</Say>` +
+    `<Connect><Stream url="${escapeXml(streamUrl)}" /></Connect>` +
+    `</Response>`;
+  res.type("text/xml").send(xml);
+});
+
+app.post("/api/twilio/speak", (req, res) => {
+  if (!verifyTwilioSignature(req)) {
+    return res.status(403).send("Invalid Twilio signature");
+  }
+  const roomId = String(req.query.roomId || "");
+  if (!isValidRoomId(roomId)) {
+    return res.status(400).type("text/xml").send("<Response><Hangup/></Response>");
+  }
+  const room = rooms.get(roomId);
+  const baseUrl = getPublicBaseUrl(req);
+  const wsBase = baseUrl.replace(/^http/i, "ws");
+  const streamUrl = `${wsBase}/ws/twilio-media/${roomId}`;
+  const pending = room?.pendingSay;
+  if (room) room.pendingSay = null;
+
+  const sayTag = pending?.text
+    ? `<Say language="${escapeXml(pending.lang || "en-US")}">${escapeXml(pending.text)}</Say>`
+    : "";
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<Response>` +
+    sayTag +
     `<Connect><Stream url="${escapeXml(streamUrl)}" /></Connect>` +
     `</Response>`;
   res.type("text/xml").send(xml);
