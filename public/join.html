@@ -203,20 +203,20 @@
             zh: "zh-CN", ar: "ar-SA", pt: "pt-BR", it: "it-IT", ru: "ru-RU"
           };
           u.lang = localeMap[item.lang] || item.lang || "en-US";
-          u.rate = 1.04;
+          u.rate = 1.08;
           u.onend = finish;
           u.onerror = finish;
           window.speechSynthesis.speak(u);
 
           // iOS Safari WebKit workaround: onend frequently never fires, so poll & enforce max duration
           const startedAt = Date.now();
-          const maxMs = Math.max(2800, Math.min(12000, item.text.length * 105 + 1500));
+          const maxMs = Math.max(2400, Math.min(10000, item.text.length * 95 + 1200));
           hardTimer = setTimeout(finish, maxMs);
           pollTimer = setInterval(function () {
-            if (Date.now() - startedAt > 700 && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+            if (Date.now() - startedAt > 550 && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
               finish();
             }
-          }, 250);
+          }, 200);
         } catch (_) {
           finish();
         }
@@ -224,6 +224,8 @@
 
       function enqueueSpeech(text, lang) {
         if (!text) return;
+        // Keep queue fresh so latency never builds up
+        if (speechQueue.length >= 2) speechQueue.shift();
         speechQueue.push({ text, lang });
         playNextSpeech();
       }
@@ -236,7 +238,8 @@
           merged.set(c, offset);
           offset += c.length;
         }
-        const targetRate = 16000;
+        // 8kHz mono PCM16 = half payload over 4G -> 2x faster upload & Gemini response
+        const targetRate = 8000;
         const ratio = inputSampleRate / targetRate;
         const outLen = Math.max(1, Math.floor(merged.length / ratio));
         const pcm16 = new Int16Array(outLen);
@@ -325,7 +328,7 @@
           for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
           const rms = Math.sqrt(sumSq / input.length);
 
-          if (rms > 0.014) {
+          if (rms > 0.012) {
             if (!vadActive) {
               vadActive = true;
               vadChunks = [];
@@ -336,14 +339,15 @@
             vadSpeechFrames += 1;
             vadSilenceFrames = 0;
             vadChunks.push(new Float32Array(input));
-            // Also flush continuous non-stop speech every ~3.5s so there is zero waiting for dead silence
-            if (vadChunks.length >= 85) {
+            // Flush continuous non-stop speech every ~2.5s (60 frames) so lag stays minimal
+            if (vadChunks.length >= 60) {
               flushVadBuffer(false);
             }
           } else if (vadActive) {
             vadChunks.push(new Float32Array(input));
             vadSilenceFrames += 1;
-            if (vadSilenceFrames >= 9 || vadChunks.length >= 85) {
+            // ~290ms silence (7 frames) triggers near-instant translation
+            if (vadSilenceFrames >= 7 || vadChunks.length >= 60) {
               flushVadBuffer(false);
             }
           }
