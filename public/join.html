@@ -135,9 +135,11 @@
         ur: "ur-PK", bn: "bn-IN", ta: "ta-IN"
       };
 
-      // Persistent unlocked <audio> player so MP3 TTS plays reliably on Android Chrome & iOS Safari
+      const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+      const isChrome = /Chrome|CriOS/i.test(navigator.userAgent || "");
       const ttsAudioEl = new Audio();
       ttsAudioEl.playsInline = true;
+      let activeBlobUrl = null;
 
       let ws = null;
       let shouldReconnect = false;
@@ -155,13 +157,12 @@
       let speechQueue = [];
       let captionsVisible = false;
 
-      // Adaptive noise-floor WAV VAD (fallback when browser lacks SpeechRecognition)
       let vadChunks = [];
       let vadActive = false;
       let vadStartMs = 0;
       let vadLastVoiceMs = 0;
       let vadSpeechFrames = 0;
-      let noiseFloor = 0.006;
+      let noiseFloor = 0.005;
       let currentSampleRate = 48000;
 
       function setStatus(text, kind) {
@@ -181,15 +182,18 @@
         }
       }
 
+      function base64ToBlobUrl(b64, mime) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return URL.createObjectURL(new Blob([bytes], { type: mime }));
+      }
+
       function unlockMobileAudio() {
-        // Unlock both HTMLAudioElement (for server MP3 TTS) and Web SpeechSynthesis on tap
         try {
           ttsAudioEl.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-          ttsAudioEl.volume = 0.01;
-          ttsAudioEl.play().then(() => {
-            ttsAudioEl.pause();
-            ttsAudioEl.volume = 1.0;
-          }).catch(() => { ttsAudioEl.volume = 1.0; });
+          ttsAudioEl.volume = 1.0;
+          ttsAudioEl.play().catch(() => {});
         } catch (_) {}
         if ("speechSynthesis" in window) {
           try {
@@ -212,14 +216,16 @@
         stateLabel.textContent = "Caller speaking…";
 
         let done = false;
-        let pollTimer = null;
         let hardTimer = null;
 
         const finish = function () {
           if (done) return;
           done = true;
-          clearInterval(pollTimer);
           clearTimeout(hardTimer);
+          if (activeBlobUrl) {
+            try { URL.revokeObjectURL(activeBlobUrl); } catch (_) {}
+            activeBlobUrl = null;
+          }
           isPeerSpeaking = false;
           voiceOrb.classList.remove("speaking");
           voiceOrb.textContent = isMuted ? "🔇" : "🎙️";
@@ -232,22 +238,24 @@
           }
         };
 
-        // Prefer crisp server-generated MP3 TTS (guaranteed Hindi/English audio on EVERY mobile browser!)
         if (item.ttsAudioBase64) {
           try {
+            activeBlobUrl = base64ToBlobUrl(item.ttsAudioBase64, "audio/mpeg");
             ttsAudioEl.onended = finish;
             ttsAudioEl.onerror = function () {
-              // Fall back to browser speechSynthesis if MP3 fails
-              speakWithBrowserTTS(item, finish);
-            };
-            ttsAudioEl.src = "data:audio/mpeg;base64," + item.ttsAudioBase64;
-            ttsAudioEl.volume = 1.0;
-            ttsAudioEl.playbackRate = 1.08;
-            hardTimer = setTimeout(finish, Math.max(2500, Math.min(9000, item.text.length * 90 + 1500)));
-            ttsAudioEl.play().catch(function () {
               clearTimeout(hardTimer);
               speakWithBrowserTTS(item, finish);
-            });
+            };
+            ttsAudioEl.src = activeBlobUrl;
+            ttsAudioEl.volume = 1.0;
+            hardTimer = setTimeout(finish, Math.max(2500, Math.min(9000, item.text.length * 90 + 1500)));
+            const p = ttsAudioEl.play();
+            if (p && typeof p.catch === "function") {
+              p.catch(function () {
+                clearTimeout(hardTimer);
+                speakWithBrowserTTS(item, finish);
+              });
+            }
             return;
           } catch (_) {}
         }
@@ -262,19 +270,26 @@
         try {
           const u = new SpeechSynthesisUtterance(item.text);
           u.lang = LOCALE_MAP[item.lang] || item.lang || "en-US";
-          u.rate = 1.1;
-          u.onend = finish;
-          u.onerror = finish;
+          u.rate = 1.08;
+          let finished = false;
+          let pollTimer = null;
+          let guardTimer = null;
+          const complete = function () {
+            if (finished) return;
+            finished = true;
+            clearInterval(pollTimer);
+            clearTimeout(guardTimer);
+            finish();
+          };
+          u.onend = complete;
+          u.onerror = complete;
           window.speechSynthesis.speak(u);
 
           const startedAt = Date.now();
-          const maxMs = Math.max(1800, Math.min(5500, item.text.length * 75 + 900));
-          const hardTimer = setTimeout(finish, maxMs);
-          const pollTimer = setInterval(function () {
+          guardTimer = setTimeout(complete, Math.max(1800, Math.min(5500, item.text.length * 75 + 900)));
+          pollTimer = setInterval(function () {
             if (Date.now() - startedAt > 400 && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-              clearInterval(pollTimer);
-              clearTimeout(hardTimer);
-              finish();
+              complete();
             }
           }, 150);
         } catch (_) {
@@ -331,7 +346,7 @@
       function flushVadBuffer(force) {
         if (vadChunks.length === 0) return;
         const chunksToSend = vadChunks;
-        const isValidSpeech = force || vadSpeechFrames >= 4;
+        const isValidSpeech = force || vadSpeechFrames >= 3;
         vadChunks = [];
         vadActive = false;
         vadStartMs = 0;
@@ -353,68 +368,9 @@
         }
       }
 
-      // Fast Path: Native Browser SpeechRecognition (ZERO Groq Whisper RPM used + sub-second latency!)
-      function tryStartSpeechRecognition() {
-        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SR) return false;
-        try {
-          recognition = new SR();
-          recognition.lang = LOCALE_MAP[myLang] || "en-US";
-          recognition.continuous = true;
-          recognition.interimResults = true;
-
-          recognition.onresult = function (event) {
-            if (isMuted || isPeerSpeaking || !ws || ws.readyState !== WebSocket.OPEN) return;
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-              const res = event.results[i];
-              const text = String(res[0]?.transcript || "").trim();
-              if (!text) continue;
-              if (res.isFinal) {
-                voiceOrb.classList.remove("listening-voice");
-                ws.send(JSON.stringify({ type: "text", text }));
-                stateLabel.textContent = "Sent ✓";
-                setTimeout(function () {
-                  if (!isPeerSpeaking && !isMuted) stateLabel.textContent = "Listening…";
-                }, 500);
-              } else {
-                voiceOrb.classList.add("listening-voice");
-                liveSub.textContent = "Listening: " + text;
-              }
-            }
-          };
-
-          recognition.onerror = function (ev) {
-            if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-              usingSpeechRec = false;
-            }
-          };
-
-          recognition.onend = function () {
-            if (shouldReconnect && usingSpeechRec) {
-              setTimeout(function () {
-                if (shouldReconnect && usingSpeechRec && recognition) {
-                  try { recognition.start(); } catch (_) {}
-                }
-              }, 250);
-            }
-          };
-
-          recognition.start();
-          usingSpeechRec = true;
-          return true;
-        } catch (_) {
-          usingSpeechRec = false;
-          return false;
-        }
-      }
-
-      async function startContinuousMic() {
-        // On Android Chrome / Desktop Chrome, SpeechRecognition uses ZERO Whisper quota and is sub-second!
-        if (tryStartSpeechRecognition()) {
-          return;
-        }
-
-        // Fallback (iOS Safari): Adaptive noise-floor WAV VAD so room fans/AC never spam Whisper
+      async function startWavMicCapture() {
+        if (audioCtx) return;
+        meterBar.classList.remove("hidden");
         mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
@@ -441,9 +397,9 @@
           let sumSq = 0;
           for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
           const rms = Math.sqrt(sumSq / input.length);
-          meterFill.style.width = Math.min(100, Math.round(rms * 500)) + "%";
+          meterFill.style.width = Math.min(100, Math.round(rms * 550)) + "%";
 
-          const dynamicThreshold = Math.max(0.016, Math.min(0.06, noiseFloor * 2.8));
+          const dynamicThreshold = Math.max(0.011, Math.min(0.04, noiseFloor * 2.2));
           const now = Date.now();
 
           if (rms > dynamicThreshold) {
@@ -457,16 +413,15 @@
             vadLastVoiceMs = now;
             vadSpeechFrames += 1;
             vadChunks.push(new Float32Array(input));
-            if (now - vadStartMs >= 3400) {
+            if (now - vadStartMs >= 3000) {
               flushVadBuffer(false);
             }
           } else {
-            // Smoothly adapt ambient room noise floor when not speaking
             if (!vadActive) {
-              noiseFloor = noiseFloor * 0.94 + rms * 0.06;
+              if (rms < 0.02) noiseFloor = noiseFloor * 0.94 + rms * 0.06;
             } else {
               vadChunks.push(new Float32Array(input));
-              if (now - vadLastVoiceMs >= 450 || now - vadStartMs >= 3400) {
+              if (now - vadLastVoiceMs >= 420 || now - vadStartMs >= 3000) {
                 flushVadBuffer(false);
               }
             }
@@ -475,6 +430,74 @@
 
         source.connect(processor);
         processor.connect(audioCtx.destination);
+      }
+
+      // Only use SpeechRecognition on non-iOS Chrome (iOS Safari webkitSpeechRecognition fails silently in continuous mode!)
+      function tryStartSpeechRecognition() {
+        if (isIOS || !isChrome) return false;
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) return false;
+        try {
+          recognition = new SR();
+          recognition.lang = LOCALE_MAP[myLang] || "en-US";
+          recognition.continuous = true;
+          recognition.interimResults = true;
+
+          recognition.onresult = function (event) {
+            if (isMuted || isPeerSpeaking || !ws || ws.readyState !== WebSocket.OPEN) return;
+            for (let i = event.resultIndex; i < event.results.length; i++) {
+              const res = event.results[i];
+              const text = String(res[0]?.transcript || "").trim();
+              if (!text) continue;
+              if (res.isFinal) {
+                voiceOrb.classList.remove("listening-voice");
+                ws.send(JSON.stringify({ type: "text", text }));
+                stateLabel.textContent = "Sent ✓";
+                setTimeout(function () {
+                  if (!isPeerSpeaking && !isMuted) stateLabel.textContent = "Listening…";
+                }, 500);
+              } else {
+                voiceOrb.classList.add("listening-voice");
+                liveSub.textContent = "You: " + text;
+              }
+            }
+          };
+
+          recognition.onerror = function (ev) {
+            if (ev.error === "no-speech") return;
+            // Automatically fall back to direct WAV mic capture on any SpeechRecognition failure
+            usingSpeechRec = false;
+            try { recognition.stop(); } catch (_) {}
+            startWavMicCapture().catch(function () {});
+          };
+
+          recognition.onend = function () {
+            if (shouldReconnect && usingSpeechRec) {
+              setTimeout(function () {
+                if (shouldReconnect && usingSpeechRec && recognition) {
+                  try { recognition.start(); } catch (_) {
+                    usingSpeechRec = false;
+                    startWavMicCapture().catch(function () {});
+                  }
+                }
+              }, 250);
+            }
+          };
+
+          recognition.start();
+          usingSpeechRec = true;
+          return true;
+        } catch (_) {
+          usingSpeechRec = false;
+          return false;
+        }
+      }
+
+      async function startContinuousMic() {
+        if (tryStartSpeechRecognition()) {
+          return;
+        }
+        await startWavMicCapture();
       }
 
       voiceOrb.addEventListener("click", function () {
@@ -566,7 +589,6 @@
         activeBtns.classList.remove("hidden");
         toggleCaptionsBtn.classList.remove("hidden");
         callTimer.classList.remove("hidden");
-        if (!usingSpeechRec) meterBar.classList.remove("hidden");
         callSeconds = 0;
         clearInterval(durationTimer);
         durationTimer = setInterval(function () {
