@@ -49,13 +49,10 @@ const GROQ_WHISPER_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"];
 const GROQ_CHAT_MODELS = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"];
 
 const PREFERRED_GEMINI_MODELS = [
-  "gemini-2.5-flash-lite",
-  "gemini-2.5-flash-lite-preview-09-2025",
   "gemini-flash-lite-latest",
-  "gemini-2.5-flash",
   "gemini-flash-latest",
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash"
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash"
 ];
 let cachedGeminiModel = null;
 let cachedSupportsThinkingZero = true;
@@ -190,11 +187,14 @@ function verifyTwilioRequest(req, room) {
 function isSilentWavBase64(b64) {
   try {
     const buf = Buffer.from(String(b64 || ""), "base64");
-    // Skip only tiny/empty clips (< 1200 bytes) so quiet mobile mics are never accidentally dropped
-    if (buf.length < 1200) return true;
     const pcmOffset = 44;
+    if (buf.length <= pcmOffset + 320) return true;
+    const sampleRate = buf.readUInt32LE(24) || 16000;
     const sampleCount = Math.floor((buf.length - pcmOffset) / 2);
     if (sampleCount <= 0) return true;
+    const durationMs = (sampleCount / Math.max(8000, sampleRate)) * 1000;
+    // Groq Whisper rejects audio shorter than ~100ms; skip sub-180ms clicks cleanly
+    if (durationMs < 180) return true;
     let sumSq = 0;
     const step = Math.max(1, Math.floor(sampleCount / 800));
     let counted = 0;
@@ -290,14 +290,18 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
       return text;
     }
     const errText = await resp.text();
-    lastErr = new Error(errText);
+    console.warn("[Groq] Whisper error", resp.status, model, errText.slice(0, 260));
+    // Ignore benign "audio too short" errors as silence instead of failing the call
+    if (resp.status === 400 && errText.toLowerCase().includes("too short")) {
+      return "";
+    }
+    lastErr = new Error(`Groq Whisper (${resp.status}): ${errText.slice(0, 180)}`);
     if (resp.status === 401 || resp.status === 403) {
       throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
     }
     if (resp.status === 429) {
       sawRateLimit = true;
       rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
-      console.warn("[Groq] Whisper 429 on", model, "— rotating to next model");
       continue;
     }
   }
@@ -351,14 +355,14 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
       return rawOut.replace(/^["'`]+|["'`]+$/g, "").trim();
     }
     const errText = await resp.text();
-    lastErr = new Error(errText);
+    console.warn("[Groq] Chat error", resp.status, model, errText.slice(0, 260));
+    lastErr = new Error(`Groq Chat (${resp.status}): ${errText.slice(0, 180)}`);
     if (resp.status === 401 || resp.status === 403) {
       throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
     }
     if (resp.status === 429) {
       sawRateLimit = true;
       rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
-      console.warn("[Groq] Chat 429 on", model, "— rotating to next model");
       continue;
     }
   }
@@ -387,15 +391,9 @@ async function translateWithGemini({ audioBase64, textInput, sourceLang, targetL
     return { transcript: "", translatedText: "" };
   }
 
-  // Prefer Groq when GROQ_API_KEY is set (fast Whisper + Llama, 14,400 free requests/day)
+  // When GROQ_API_KEY is configured, use Groq exclusively so stale/deprecated Gemini keys never break calls
   if (GROQ_API_KEY) {
-    try {
-      return await translateWithGroq({ audioBase64, textInput, sourceLang, targetLang });
-    } catch (groqErr) {
-      console.warn("[Groq] Failed:", groqErr?.message || groqErr);
-      if (!GEMINI_API_KEY) throw groqErr;
-      console.warn("[Groq] Falling back to Gemini...");
-    }
+    return await translateWithGroq({ audioBase64, textInput, sourceLang, targetLang });
   }
 
   if (!GEMINI_API_KEY) {
@@ -659,6 +657,20 @@ app.get("/api/health", (_req, res) => {
     twilioConfigured: Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_PHONE_NUMBER),
     desktopSupported: true
   });
+});
+
+// Quick diagnostic endpoint to verify Groq Chat + Whisper live on Render
+app.get("/api/test-groq", async (_req, res) => {
+  if (!GROQ_API_KEY) {
+    return res.status(400).json({ ok: false, error: "GROQ_API_KEY is not set in Render Environment." });
+  }
+  try {
+    const t0 = Date.now();
+    const out = await translateTextWithGroq("Hello, how are you?", "en", "hi");
+    res.json({ ok: true, latencyMs: Date.now() - t0, sampleTranslation: out });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 // Real-time Speech/Text Translation + Optional MP3 TTS (used by Desktop Virtual Mic Bridge & Chrome Extension)
