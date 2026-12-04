@@ -193,8 +193,7 @@ function isSilentWavBase64(b64) {
     const sampleCount = Math.floor((buf.length - pcmOffset) / 2);
     if (sampleCount <= 0) return true;
     const durationMs = (sampleCount / Math.max(8000, sampleRate)) * 1000;
-    // Skip short clicks (< 260ms) so background taps never burn Groq's 20 RPM Whisper quota
-    if (durationMs < 260) return true;
+    if (durationMs < 200) return true;
     let sumSq = 0;
     let peak = 0;
     const step = Math.max(1, Math.floor(sampleCount / 800));
@@ -206,7 +205,7 @@ function isSilentWavBase64(b64) {
       counted += 1;
     }
     const rms = Math.sqrt(sumSq / Math.max(1, counted));
-    return rms < 0.005 || peak < 0.02;
+    return rms < 0.0018 || peak < 0.008;
   } catch {
     return false;
   }
@@ -1237,13 +1236,18 @@ function handleRoomSocket(ws, roomId, params) {
         targetLang
       };
 
+      console.log(`[Room ${roomId}] ${role} (${sourceLang}->${targetLang}): "${result.transcript}" => "${result.translatedText}"`);
+
       // Send immediately to Host iPhone (speaks via native AVSpeechSynthesizer with zero extra delay)
       sendJson(room.hostWs, payload);
 
-      // For Guest browser, attach crisp MP3 TTS when Host spoke so Hindi/English ALWAYS plays loudly on every phone
+      // For Guest browser, race fast MP3 TTS against 1200ms cap so Guest NEVER stalls waiting for TTS
       if (room.guestWs && room.guestWs.readyState === 1) {
         if (role !== "guest") {
-          const mp3Buf = await synthesizeTtsMp3Buffer(result.translatedText, targetLang);
+          const mp3Buf = await Promise.race([
+            synthesizeTtsMp3Buffer(result.translatedText, targetLang),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1200))
+          ]);
           sendJson(room.guestWs, {
             ...payload,
             ttsAudioBase64: mp3Buf ? mp3Buf.toString("base64") : null
