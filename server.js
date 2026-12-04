@@ -190,8 +190,8 @@ function verifyTwilioRequest(req, room) {
 function isSilentWavBase64(b64) {
   try {
     const buf = Buffer.from(String(b64 || ""), "base64");
-    // Skip tiny/empty clips (< 2400 bytes ~0.15s @ 8kHz) so we never waste Gemini API quota on clicks/noise
-    if (buf.length < 2400) return true;
+    // Skip only tiny/empty clips (< 1200 bytes) so quiet mobile mics are never accidentally dropped
+    if (buf.length < 1200) return true;
     const pcmOffset = 44;
     const sampleCount = Math.floor((buf.length - pcmOffset) / 2);
     if (sampleCount <= 0) return true;
@@ -204,7 +204,7 @@ function isSilentWavBase64(b64) {
       counted += 1;
     }
     const rms = Math.sqrt(sumSq / Math.max(1, counted));
-    return rms < 0.006;
+    return rms < 0.0018;
   } catch {
     return false;
   }
@@ -244,8 +244,8 @@ async function discoverFlashModels() {
 // MARK: - Groq Speech-to-Text (Whisper) + Translation (Llama) Engine
 
 const WHISPER_HALLUCINATION_PHRASES = new Set([
-  "thank you", "thanks for watching", "thank you for watching", "subscribe",
-  "like and subscribe", "you", "bye", "subtitles by", "amara.org",
+  "thanks for watching", "thank you for watching", "subscribe",
+  "like and subscribe", "subtitles by", "amara.org",
   "mbc", "music", "applause", "silence"
 ]);
 
@@ -268,7 +268,7 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
     const form = new FormData();
     form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "audio.wav");
     form.append("model", model);
-    form.append("response_format", "verbose_json");
+    form.append("response_format", "json");
     form.append("temperature", "0");
     if (langHint) {
       form.append("language", langHint);
@@ -283,14 +283,9 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
       const json = await resp.json();
       const text = String(json?.text || "").trim();
       if (!text) return "";
-      const segments = Array.isArray(json?.segments) ? json.segments : [];
-      if (segments.length > 0) {
-        const avgNoSpeech = segments.reduce((acc, s) => acc + Number(s?.no_speech_prob || 0), 0) / segments.length;
-        if (avgNoSpeech > 0.78) return "";
-        const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
-        if (avgNoSpeech > 0.42 && WHISPER_HALLUCINATION_PHRASES.has(normalized)) {
-          return "";
-        }
+      const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+      if (WHISPER_HALLUCINATION_PHRASES.has(normalized)) {
+        return "";
       }
       return text;
     }
@@ -337,15 +332,15 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
       body: JSON.stringify({
         model,
         temperature: 0.1,
-        max_tokens: 120,
+        max_tokens: 85,
         messages: [
           {
             role: "system",
-            content: "You are a real-time phone call interpreter. Translate naturally and concisely for speech. Reply ONLY with the translated text—no quotes, labels, notes, or explanations."
+            content: "Live call interpreter. Reply ONLY with the natural spoken translation. No quotes or notes."
           },
           {
             role: "user",
-            content: `Translate from ${sourceDesc} into ${targetDesc}:\n${cleanIn}`
+            content: `${sourceDesc} -> ${targetDesc}: ${cleanIn}`
           }
         ]
       })
