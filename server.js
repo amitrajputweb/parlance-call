@@ -10,6 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 8080);
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const BRIDGE_ACCESS_TOKEN = (process.env.BRIDGE_ACCESS_TOKEN || "").trim();
 const TWILIO_ACCOUNT_SID = (process.env.TWILIO_ACCOUNT_SID || "").trim();
@@ -31,6 +32,22 @@ const TWILIO_SAY_LANG = {
   bn: "bn-IN", ta: "ta-IN", ur: "ur-PK", sw: "sw-KE"
 };
 
+const LANG_DISPLAY_NAME = {
+  auto: "the detected language",
+  en: "English",
+  "simple-en": "simple, short everyday English",
+  hi: "Hindi (Devanagari script)",
+  hinglish: "natural conversational Hinglish (spoken Hindi written in Roman/English letters mixed with everyday English)",
+  es: "Spanish", fr: "French", de: "German", ja: "Japanese", ko: "Korean",
+  zh: "Chinese (Simplified)", ar: "Arabic", pt: "Portuguese", it: "Italian",
+  ru: "Russian", tr: "Turkish", nl: "Dutch", pl: "Polish", sv: "Swedish",
+  vi: "Vietnamese", th: "Thai", id: "Indonesian", uk: "Ukrainian", el: "Greek",
+  he: "Hebrew", bn: "Bengali", ta: "Tamil", ur: "Urdu", sw: "Swahili"
+};
+
+const GROQ_WHISPER_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3"];
+const GROQ_CHAT_MODELS = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"];
+
 const PREFERRED_GEMINI_MODELS = [
   "gemini-2.5-flash-lite",
   "gemini-2.5-flash-lite-preview-09-2025",
@@ -49,6 +66,15 @@ const rooms = new Map();
 
 const app = express();
 app.set("trust proxy", 1);
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Parlance-Token");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  next();
+});
 app.use(express.json({ limit: "12mb" }));
 app.use(express.urlencoded({ extended: false }));
 
@@ -215,12 +241,170 @@ async function discoverFlashModels() {
   }
 }
 
-async function translateWithGemini({ audioBase64, textInput, sourceLang, targetLang }) {
-  if (!GEMINI_API_KEY) {
-    throw new Error("GEMINI_API_KEY is not configured on the Call Bridge server.");
+// MARK: - Groq Speech-to-Text (Whisper) + Translation (Llama) Engine
+
+const WHISPER_HALLUCINATION_PHRASES = new Set([
+  "thank you", "thanks for watching", "thank you for watching", "subscribe",
+  "like and subscribe", "you", "bye", "subtitles by", "amara.org",
+  "mbc", "music", "applause", "silence"
+]);
+
+function groqWhisperLangHint(code) {
+  if (!code || code === "auto" || code === "hinglish") return null;
+  if (code === "simple-en") return "en";
+  return code;
+}
+
+async function transcribeWithGroq(audioBase64, sourceLang) {
+  const wavBuf = Buffer.from(String(audioBase64 || ""), "base64");
+  const langHint = groqWhisperLangHint(sourceLang);
+  const now = Date.now();
+  const models = GROQ_WHISPER_MODELS.filter((m) => (rateLimitedModels.get(`groq:${m}`) || 0) <= now);
+  if (models.length === 0) models.push(...GROQ_WHISPER_MODELS);
+
+  let lastErr = null;
+  let sawRateLimit = false;
+  for (const model of models) {
+    const form = new FormData();
+    form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "audio.wav");
+    form.append("model", model);
+    form.append("response_format", "verbose_json");
+    form.append("temperature", "0");
+    if (langHint) {
+      form.append("language", langHint);
+    }
+
+    const resp = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+      body: form
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      const text = String(json?.text || "").trim();
+      if (!text) return "";
+      const segments = Array.isArray(json?.segments) ? json.segments : [];
+      if (segments.length > 0) {
+        const avgNoSpeech = segments.reduce((acc, s) => acc + Number(s?.no_speech_prob || 0), 0) / segments.length;
+        if (avgNoSpeech > 0.78) return "";
+        const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+        if (avgNoSpeech > 0.42 && WHISPER_HALLUCINATION_PHRASES.has(normalized)) {
+          return "";
+        }
+      }
+      return text;
+    }
+    const errText = await resp.text();
+    lastErr = new Error(errText);
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
+    }
+    if (resp.status === 429) {
+      sawRateLimit = true;
+      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
+      console.warn("[Groq] Whisper 429 on", model, "— rotating to next model");
+      continue;
+    }
   }
+  if (sawRateLimit) {
+    throw new Error("Groq speech rate limit reached briefly. Wait a few seconds and speak again.");
+  }
+  throw lastErr || new Error("Groq speech transcription failed.");
+}
+
+async function translateTextWithGroq(text, sourceLang, targetLang) {
+  const cleanIn = String(text || "").trim();
+  if (!cleanIn) return "";
+  if (sourceLang === targetLang && sourceLang !== "auto" && sourceLang !== "hinglish" && sourceLang !== "simple-en") {
+    return cleanIn;
+  }
+
+  const targetDesc = LANG_DISPLAY_NAME[targetLang] || targetLang;
+  const sourceDesc = LANG_DISPLAY_NAME[sourceLang] || sourceLang;
+  const now = Date.now();
+  const models = GROQ_CHAT_MODELS.filter((m) => (rateLimitedModels.get(`groq:${m}`) || 0) <= now);
+  if (models.length === 0) models.push(...GROQ_CHAT_MODELS);
+
+  let lastErr = null;
+  let sawRateLimit = false;
+  for (const model of models) {
+    const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GROQ_API_KEY}`
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        max_tokens: 120,
+        messages: [
+          {
+            role: "system",
+            content: "You are a real-time phone call interpreter. Translate naturally and concisely for speech. Reply ONLY with the translated text—no quotes, labels, notes, or explanations."
+          },
+          {
+            role: "user",
+            content: `Translate from ${sourceDesc} into ${targetDesc}:\n${cleanIn}`
+          }
+        ]
+      })
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      const rawOut = String(json?.choices?.[0]?.message?.content || "").trim();
+      return rawOut.replace(/^["'`]+|["'`]+$/g, "").trim();
+    }
+    const errText = await resp.text();
+    lastErr = new Error(errText);
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
+    }
+    if (resp.status === 429) {
+      sawRateLimit = true;
+      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
+      console.warn("[Groq] Chat 429 on", model, "— rotating to next model");
+      continue;
+    }
+  }
+  if (sawRateLimit) {
+    throw new Error("Groq translation rate limit reached briefly. Wait a few seconds and try again.");
+  }
+  throw lastErr || new Error("Groq translation failed.");
+}
+
+async function translateWithGroq({ audioBase64, textInput, sourceLang, targetLang }) {
+  if (!GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is not configured on the Call Bridge server.");
+  }
+  const transcript = audioBase64
+    ? await transcribeWithGroq(audioBase64, sourceLang)
+    : String(textInput || "").trim();
+  if (!transcript) {
+    return { transcript: "", translatedText: "" };
+  }
+  const translatedText = await translateTextWithGroq(transcript, sourceLang, targetLang);
+  return { transcript, translatedText };
+}
+
+async function translateWithGemini({ audioBase64, textInput, sourceLang, targetLang }) {
   if (audioBase64 && isSilentWavBase64(audioBase64)) {
     return { transcript: "", translatedText: "" };
+  }
+
+  // Prefer Groq when GROQ_API_KEY is set (fast Whisper + Llama, 14,400 free requests/day)
+  if (GROQ_API_KEY) {
+    try {
+      return await translateWithGroq({ audioBase64, textInput, sourceLang, targetLang });
+    } catch (groqErr) {
+      console.warn("[Groq] Failed:", groqErr?.message || groqErr);
+      if (!GEMINI_API_KEY) throw groqErr;
+      console.warn("[Groq] Falling back to Gemini...");
+    }
+  }
+
+  if (!GEMINI_API_KEY) {
+    throw new Error("Add GROQ_API_KEY (free at console.groq.com) or GEMINI_API_KEY in Render → Environment.");
   }
   const modeRule = targetLang === "hinglish"
     ? "Output natural conversational spoken Hindi in Roman script mixed with everyday English."
@@ -398,14 +582,149 @@ async function speakIntoTwilioCall(room, translatedText, targetLang, publicBaseU
   });
 }
 
+// MARK: - Server-Side TTS Helper (MP3 bytes so Desktop & Chrome Extension can route via setSinkId into Virtual Mic/Headphones)
+
+const TTS_LANG_MAP = {
+  auto: "en",
+  en: "en",
+  "simple-en": "en",
+  hi: "hi",
+  hinglish: "hi",
+  es: "es", fr: "fr", de: "de", ja: "ja", ko: "ko",
+  zh: "zh-CN", ar: "ar", pt: "pt", it: "it", ru: "ru",
+  tr: "tr", nl: "nl", pl: "pl", sv: "sv", vi: "vi",
+  th: "th", id: "id", uk: "uk", el: "el", he: "iw",
+  bn: "bn", ta: "ta", ur: "ur", sw: "sw"
+};
+
+function splitTtsChunks(text, maxLen = 175) {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const chunks = [];
+  let rest = cleaned;
+  while (rest.length > maxLen) {
+    let idx = rest.lastIndexOf(" ", maxLen);
+    if (idx < 40) idx = maxLen;
+    chunks.push(rest.slice(0, idx).trim());
+    rest = rest.slice(idx).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.slice(0, 4);
+}
+
+async function synthesizeTtsMp3Buffer(text, targetLang) {
+  const tl = TTS_LANG_MAP[sanitizeLang(targetLang, "en")] || "en";
+  const chunks = splitTtsChunks(text, 175);
+  if (chunks.length === 0) return null;
+
+  const buffers = [];
+  for (const chunk of chunks) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(chunk)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+          Referer: "https://translate.google.com/"
+        }
+      });
+      if (!resp.ok) return null;
+      const arrBuf = await resp.arrayBuffer();
+      if (arrBuf.byteLength > 0) {
+        buffers.push(Buffer.from(arrBuf));
+      }
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return buffers.length > 0 ? Buffer.concat(buffers) : null;
+}
+
 // MARK: - HTTP Routes
 
+app.get("/", (_req, res) => {
+  res.sendFile(path.join(__dirname, "public", "desktop.html"));
+});
+
+app.get("/desktop", (_req, res) => {
+  res.sendFile(path.join(__dirname, "public", "desktop.html"));
+});
+
 app.get("/api/health", (_req, res) => {
+  const aiReady = Boolean(GROQ_API_KEY || GEMINI_API_KEY);
   res.json({
     ok: true,
-    geminiConfigured: Boolean(GEMINI_API_KEY),
-    twilioConfigured: Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_PHONE_NUMBER)
+    groqConfigured: Boolean(GROQ_API_KEY),
+    geminiConfigured: aiReady,
+    aiProvider: GROQ_API_KEY ? "groq" : (GEMINI_API_KEY ? "gemini" : "none"),
+    twilioConfigured: Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN && TWILIO_PHONE_NUMBER),
+    desktopSupported: true
   });
+});
+
+// Real-time Speech/Text Translation + Optional MP3 TTS (used by Desktop Virtual Mic Bridge & Chrome Extension)
+app.post("/api/translate", requireAccessToken, async (req, res) => {
+  try {
+    const audioBase64 = typeof req.body?.audioBase64 === "string" ? req.body.audioBase64 : null;
+    const textInput = typeof req.body?.textInput === "string" ? req.body.textInput.slice(0, 1200) : null;
+    if (!audioBase64 && !textInput) {
+      return res.status(400).json({ error: "Provide audioBase64 or textInput." });
+    }
+    const sourceLang = sanitizeLang(req.body?.sourceLang, "auto");
+    const targetLang = sanitizeLang(req.body?.targetLang, "en");
+    const includeTts = req.body?.includeTts !== false;
+
+    const result = await translateWithGemini({
+      audioBase64,
+      textInput,
+      sourceLang,
+      targetLang
+    });
+
+    if (!result.translatedText) {
+      return res.json({ transcript: "", translatedText: "", ttsAudioBase64: null, ttsMimeType: null });
+    }
+
+    let ttsAudioBase64 = null;
+    if (includeTts) {
+      const mp3Buf = await synthesizeTtsMp3Buffer(result.translatedText, targetLang);
+      if (mp3Buf) {
+        ttsAudioBase64 = mp3Buf.toString("base64");
+      }
+    }
+
+    res.json({
+      transcript: result.transcript || "",
+      translatedText: result.translatedText,
+      ttsAudioBase64,
+      ttsMimeType: ttsAudioBase64 ? "audio/mpeg" : null,
+      sourceLang,
+      targetLang
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Translation failed." });
+  }
+});
+
+// Standalone MP3 TTS endpoint for Desktop/Chrome Extension audio routing via setSinkId
+app.post("/api/tts", requireAccessToken, async (req, res) => {
+  try {
+    const text = String(req.body?.text || "").trim().slice(0, 600);
+    const lang = sanitizeLang(req.body?.lang, "en");
+    if (!text) return res.status(400).json({ error: "Missing text." });
+    const mp3Buf = await synthesizeTtsMp3Buffer(text, lang);
+    if (!mp3Buf) {
+      return res.status(502).json({ error: "TTS audio unavailable right now." });
+    }
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.send(mp3Buf);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "TTS failed." });
+  }
 });
 
 // Option 2: Create a Free Internet Link Call Room
