@@ -1,1 +1,1158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Parlance Desktop Studio — Live Call Translator for Zoom, Teams, Meet & WhatsApp</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #162038;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --indigo: #6366f1;
+      --indigo-glow: rgba(99, 102, 241, 0.25);
+      --teal: #14b8a6;
+      --teal-glow: rgba(20, 184, 166, 0.22);
+      --danger: #ef4444;
+      --amber: #f59e0b;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at 12% 0%, #172042 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 14px 20px;
+      backdrop-filter: blur(12px);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--indigo), var(--teal));
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 18px;
+      color: #fff;
+      box-shadow: 0 8px 20px var(--indigo-glow);
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { font-size: 12px; color: var(--muted); }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(148, 163, 184, 0.12);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .pill.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.12); }
+    .pill.ok .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .pill.warn { color: #fde68a; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.12); }
+    .pill.warn .dot { background: var(--amber); }
+
+    button, select, input {
+      font-family: inherit;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .btn:hover { background: #1e2d4d; border-color: rgba(148, 163, 184, 0.35); }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--indigo), #4f46e5);
+      border-color: transparent;
+      padding: 12px 24px;
+      font-size: 15px;
+      box-shadow: 0 10px 26px var(--indigo-glow);
+    }
+    .btn-primary:hover { background: linear-gradient(135deg, #818cf8, #4f46e5); }
+    .btn-danger {
+      background: linear-gradient(135deg, #ef4444, #dc2626);
+      border-color: transparent;
+      padding: 12px 24px;
+      font-size: 15px;
+      box-shadow: 0 10px 26px rgba(239, 68, 68, 0.25);
+    }
+    .btn-danger:hover { background: linear-gradient(135deg, #f87171, #dc2626); }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 9px; }
+
+    .control-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 16px 20px;
+    }
+    .lang-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .field label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    select, input[type="text"], input[type="password"] {
+      background: #090f1e;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      outline: none;
+      min-width: 170px;
+    }
+    select:focus, input:focus { border-color: var(--indigo); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: relative;
+      overflow: hidden;
+    }
+    .card.incoming { border-top: 3px solid var(--teal); }
+    .card.outgoing { border-top: 3px solid var(--indigo); }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; }
+    .card-sub { font-size: 12px; color: var(--muted); }
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle input { width: 16px; height: 16px; accent-color: var(--indigo); cursor: pointer; }
+
+    .meter-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .meter-bg {
+      flex: 1;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.08s linear;
+    }
+    .incoming .meter-fill { background: linear-gradient(90deg, var(--teal), #5eead4); }
+    .outgoing .meter-fill { background: linear-gradient(90deg, var(--indigo), #a5b4fc); }
+    .status-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+      min-width: 86px;
+      text-align: center;
+    }
+    .status-tag.active { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .status-tag.busy { background: rgba(245, 158, 11, 0.2); color: #fde68a; }
+    .status-tag.speaking { background: rgba(99, 102, 241, 0.25); color: #c7d2fe; }
+
+    .card-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .full-select { width: 100%; }
+
+    .quick-say {
+      display: flex;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .quick-say input { flex: 1; min-width: 0; }
+
+    .transcript-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .transcript-list {
+      max-height: 290px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-right: 4px;
+    }
+    .empty-state {
+      text-align: center;
+      color: var(--muted);
+      padding: 28px 12px;
+      font-size: 13px;
+    }
+    .turn {
+      padding: 11px 14px;
+      border-radius: 14px;
+      background: rgba(9, 15, 30, 0.85);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .turn.them { border-left: 3px solid var(--teal); }
+    .turn.you { border-left: 3px solid var(--indigo); }
+    .turn-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .turn-translated { font-size: 15px; font-weight: 600; color: var(--text); }
+    .turn-original { font-size: 12px; color: var(--muted); }
+
+    .guide-box {
+      background: rgba(20, 184, 166, 0.08);
+      border: 1px solid rgba(20, 184, 166, 0.28);
+      border-radius: 16px;
+      padding: 16px 18px;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .guide-box.open { display: flex; }
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 800px) { .guide-grid { grid-template-columns: 1fr; } }
+    .guide-col {
+      background: rgba(7, 11, 20, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .guide-col h3 { font-size: 13px; margin-bottom: 6px; color: #5eead4; }
+    .guide-col ol { padding-left: 18px; display: flex; flex-direction: column; gap: 5px; color: #cbd5e1; }
+    code {
+      background: rgba(148, 163, 184, 0.16);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+    .error-banner {
+      display: none;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+    }
+    .error-banner.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">P</div>
+        <div>
+          <h1>Parlance Desktop Studio</h1>
+          <p>Live 2-Way Voice Translator for Zoom, Teams, Google Meet &amp; WhatsApp Desktop</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="serverBadge" class="pill"><span class="dot"></span>Checking server...</span>
+        <button id="guideBtn" class="btn btn-sm" type="button">Setup Guide (Mac / Windows)</button>
+        <button id="refreshDevicesBtn" class="btn btn-sm" type="button">Refresh Audio Devices</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <section id="guideBox" class="guide-box">
+      <div class="card-head">
+        <strong>How to Connect Parlance to Zoom, Microsoft Teams, Google Meet &amp; WhatsApp Desktop</strong>
+        <button id="closeGuideBtn" class="btn btn-sm" type="button">Hide</button>
+      </div>
+      <div class="guide-grid">
+        <div class="guide-col">
+          <h3>Mac (macOS) — Free BlackHole Audio Driver</h3>
+          <ol>
+            <li>Install free <strong>BlackHole 2ch</strong> (for 1-way) + <strong>BlackHole 16ch</strong> (for full 2-way): run <code>brew install blackhole-2ch blackhole-16ch</code> or download from <code>existential.audio/blackhole</code>.</li>
+            <li>In <strong>Zoom / Teams / WhatsApp Desktop</strong> Audio Settings:
+              <br/>• <strong>Speaker</strong> = <code>BlackHole 2ch</code>
+              <br/>• <strong>Microphone</strong> = <code>BlackHole 16ch</code>
+            </li>
+            <li>In <strong>Parlance Desktop Studio</strong> below:
+              <br/>• <strong>Incoming Capture</strong> = <code>BlackHole 2ch</code> → <strong>Play To</strong> = Your Headphones/AirPods
+              <br/>• <strong>Outgoing Mic</strong> = Your Real Mic → <strong>Inject Into</strong> = <code>BlackHole 16ch</code>
+            </li>
+            <li>Click <strong>Start Live Bridge</strong> — speak naturally and hear live translated voice!</li>
+          </ol>
+        </div>
+        <div class="guide-col">
+          <h3>Windows — Free VB-Audio Virtual Cable</h3>
+          <ol>
+            <li>Install free <strong>VB-Cable</strong> from <code>vb-audio.com/Cable</code> (optional: add Cable-A/B for full 2-way).</li>
+            <li>In <strong>Zoom / Teams / WhatsApp Desktop</strong> Audio Settings:
+              <br/>• <strong>Speaker</strong> = <code>CABLE Input (VB-Audio)</code>
+              <br/>• <strong>Microphone</strong> = <code>CABLE-A Output</code> (or use 1-way mic injection)
+            </li>
+            <li>In <strong>Parlance Desktop Studio</strong> below:
+              <br/>• <strong>Incoming Capture</strong> = <code>CABLE Output</code> → <strong>Play To</strong> = Your Headphones
+              <br/>• <strong>Outgoing Mic</strong> = Your Real Mic → <strong>Inject Into</strong> = <code>CABLE-A Input</code>
+            </li>
+            <li><em>Tip for Google Meet / Teams Web / WhatsApp Web:</em> Install the included <strong>Parlance Chrome Extension</strong> — it captures browser tab audio with 1 click and needs zero virtual cable for listening!</li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <section class="control-bar">
+      <div class="lang-group">
+        <div class="field">
+          <label for="myLang">My Language (You Speak)</label>
+          <select id="myLang"></select>
+        </div>
+        <button id="swapLangBtn" class="btn btn-sm" type="button" style="margin-top:16px" title="Swap languages">⇄</button>
+        <div class="field">
+          <label for="peerLang">Their Language (Call Partner)</label>
+          <select id="peerLang"></select>
+        </div>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <button id="muteMyMicBtn" class="btn" type="button" style="display:none;">Mute My Mic</button>
+        <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Start Live Translation Bridge</button>
+      </div>
+    </section>
+
+    <section class="grid">
+      <!-- Channel 1: Incoming (Zoom/Teams Speaker -> Translated -> Your Headphones) -->
+      <div class="card incoming">
+        <div class="card-head">
+          <div>
+            <div class="card-title">1. Incoming Call Audio (Them → You)</div>
+            <div class="card-sub">Listens to Zoom / Teams / Meet and speaks translation into your headphones</div>
+          </div>
+          <label class="toggle">
+            <input id="incomingEnabled" type="checkbox" checked />
+            Active
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="incomingInput">Capture Call Audio From (Virtual Cable)</label>
+          <select id="incomingInput" class="full-select"></select>
+        </div>
+
+        <div class="field">
+          <label for="incomingOutput">Play Translated Voice To (Your Headphones)</label>
+          <select id="incomingOutput" class="full-select"></select>
+        </div>
+
+        <div class="meter-wrap">
+          <div class="meter-bg"><div id="incomingMeter" class="meter-fill"></div></div>
+          <span id="incomingStatus" class="status-tag">Idle</span>
+        </div>
+
+        <div class="card-row">
+          <label class="toggle">
+            <input id="passthroughOriginal" type="checkbox" />
+            Keep soft original voice (15%)
+          </label>
+          <button id="testIncomingBtn" class="btn btn-sm" type="button">Test Headphones</button>
+        </div>
+      </div>
+
+      <!-- Channel 2: Outgoing (Your Real Mic -> Translated -> Virtual Mic into Zoom/Teams) -->
+      <div class="card outgoing">
+        <div class="card-head">
+          <div>
+            <div class="card-title">2. Outgoing Voice (You → Call App)</div>
+            <div class="card-sub">Translates your mic and injects spoken voice into Zoom / Teams / WhatsApp</div>
+          </div>
+          <label class="toggle">
+            <input id="outgoingEnabled" type="checkbox" checked />
+            Active
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="outgoingInput">Your Physical Microphone</label>
+          <select id="outgoingInput" class="full-select"></select>
+        </div>
+
+        <div class="field">
+          <label for="outgoingOutput">Inject Translated Voice Into (Virtual Mic)</label>
+          <select id="outgoingOutput" class="full-select"></select>
+        </div>
+
+        <div class="meter-wrap">
+          <div class="meter-bg"><div id="outgoingMeter" class="meter-fill"></div></div>
+          <span id="outgoingStatus" class="status-tag">Idle</span>
+        </div>
+
+        <div class="quick-say">
+          <input id="quickSayInput" type="text" placeholder="Type something to translate &amp; speak into the call..." />
+          <button id="quickSayBtn" class="btn btn-sm" type="button">Speak Into Call</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="transcript-card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">Live Bilingual Call Transcript</div>
+          <div class="card-sub">Real-time record of translated conversation on both channels</div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="copyTranscriptBtn" class="btn btn-sm" type="button">Copy</button>
+          <button id="clearTranscriptBtn" class="btn btn-sm" type="button">Clear</button>
+        </div>
+      </div>
+      <div id="transcriptList" class="transcript-list">
+        <div class="empty-state">Select your audio devices above and click <strong>Start Live Translation Bridge</strong>.</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const LANGUAGES = [
+      ["hi", "Hindi (हिन्दी)"],
+      ["hinglish", "Hinglish (Roman Hindi)"],
+      ["en", "English"],
+      ["simple-en", "Simple English"],
+      ["es", "Spanish"],
+      ["fr", "French"],
+      ["de", "German"],
+      ["ar", "Arabic"],
+      ["ur", "Urdu"],
+      ["bn", "Bengali"],
+      ["ta", "Tamil"],
+      ["ja", "Japanese"],
+      ["ko", "Korean"],
+      ["zh", "Chinese"],
+      ["pt", "Portuguese"],
+      ["it", "Italian"],
+      ["ru", "Russian"],
+      ["tr", "Turkish"],
+      ["auto", "Auto Detect"]
+    ];
+
+    const els = {
+      serverBadge: document.getElementById("serverBadge"),
+      errorBanner: document.getElementById("errorBanner"),
+      guideBtn: document.getElementById("guideBtn"),
+      closeGuideBtn: document.getElementById("closeGuideBtn"),
+      guideBox: document.getElementById("guideBox"),
+      refreshDevicesBtn: document.getElementById("refreshDevicesBtn"),
+      myLang: document.getElementById("myLang"),
+      peerLang: document.getElementById("peerLang"),
+      swapLangBtn: document.getElementById("swapLangBtn"),
+      toggleBridgeBtn: document.getElementById("toggleBridgeBtn"),
+      muteMyMicBtn: document.getElementById("muteMyMicBtn"),
+      incomingEnabled: document.getElementById("incomingEnabled"),
+      incomingInput: document.getElementById("incomingInput"),
+      incomingOutput: document.getElementById("incomingOutput"),
+      incomingMeter: document.getElementById("incomingMeter"),
+      incomingStatus: document.getElementById("incomingStatus"),
+      passthroughOriginal: document.getElementById("passthroughOriginal"),
+      testIncomingBtn: document.getElementById("testIncomingBtn"),
+      outgoingEnabled: document.getElementById("outgoingEnabled"),
+      outgoingInput: document.getElementById("outgoingInput"),
+      outgoingOutput: document.getElementById("outgoingOutput"),
+      outgoingMeter: document.getElementById("outgoingMeter"),
+      outgoingStatus: document.getElementById("outgoingStatus"),
+      quickSayInput: document.getElementById("quickSayInput"),
+      quickSayBtn: document.getElementById("quickSayBtn"),
+      transcriptList: document.getElementById("transcriptList"),
+      copyTranscriptBtn: document.getElementById("copyTranscriptBtn"),
+      clearTranscriptBtn: document.getElementById("clearTranscriptBtn")
+    };
+
+    const API_BASE = window.location.origin;
+    let bridgeRunning = false;
+    let myMicMuted = false;
+    let incomingChannel = null;
+    let outgoingChannel = null;
+    const transcriptHistory = [];
+
+    function populateLanguages() {
+      for (const [code, name] of LANGUAGES) {
+        if (code !== "auto") {
+          const o1 = document.createElement("option");
+          o1.value = code;
+          o1.textContent = name;
+          els.myLang.appendChild(o1);
+        }
+        const o2 = document.createElement("option");
+        o2.value = code;
+        o2.textContent = name;
+        els.peerLang.appendChild(o2);
+      }
+      els.myLang.value = localStorage.getItem("parlance_myLang") || "hi";
+      els.peerLang.value = localStorage.getItem("parlance_peerLang") || "en";
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        els.errorBanner.classList.remove("show");
+        els.errorBanner.textContent = "";
+        return;
+      }
+      els.errorBanner.textContent = msg;
+      els.errorBanner.classList.add("show");
+    }
+
+    async function checkHealth() {
+      try {
+        const resp = await fetch(`${API_BASE}/api/health`);
+        const json = await resp.json();
+        if (json.ok && json.geminiConfigured) {
+          const providerLabel = json.aiProvider === "groq" ? "Groq AI Connected" : "Gemini AI Connected";
+          els.serverBadge.className = "pill ok";
+          els.serverBadge.innerHTML = `<span class="dot"></span>${providerLabel}`;
+        } else {
+          els.serverBadge.className = "pill warn";
+          els.serverBadge.innerHTML = `<span class="dot"></span>Set GROQ_API_KEY on Server`;
+        }
+      } catch {
+        els.serverBadge.className = "pill warn";
+        els.serverBadge.innerHTML = `<span class="dot"></span>Bridge Unreachable`;
+      }
+    }
+
+    function isVirtualDeviceName(label) {
+      return /(blackhole|vb-audio|cable|loopback|soundflower|virtual)/i.test(label || "");
+    }
+
+    async function loadAudioDevices(requestPermission = false) {
+      try {
+        if (requestPermission && navigator.mediaDevices?.getUserMedia) {
+          const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+          tmp.getTracks().forEach((t) => t.stop());
+        }
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter((d) => d.kind === "audioinput");
+        const outputs = devices.filter((d) => d.kind === "audiooutput");
+
+        const fillSelect = (selectEl, list, savedKey) => {
+          const prev = selectEl.value || localStorage.getItem(savedKey) || "";
+          selectEl.innerHTML = "";
+          if (list.length === 0) {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "Click 'Refresh Audio Devices' to grant mic access";
+            selectEl.appendChild(opt);
+            return;
+          }
+          for (const d of list) {
+            const opt = document.createElement("option");
+            opt.value = d.deviceId;
+            opt.textContent = d.label || `${d.kind === "audioinput" ? "Microphone" : "Speaker"} (${d.deviceId.slice(0, 6)})`;
+            selectEl.appendChild(opt);
+          }
+          if (prev && list.some((d) => d.deviceId === prev)) {
+            selectEl.value = prev;
+          }
+        };
+
+        fillSelect(els.incomingInput, inputs, "parlance_in_in");
+        fillSelect(els.incomingOutput, outputs, "parlance_in_out");
+        fillSelect(els.outgoingInput, inputs, "parlance_out_in");
+        fillSelect(els.outgoingOutput, outputs, "parlance_out_out");
+
+        // Smart auto-detection when first time opening
+        if (!localStorage.getItem("parlance_in_in")) {
+          const virtIn = inputs.find((d) => /blackhole 2ch|cable output|virtual|loopback/i.test(d.label));
+          if (virtIn) els.incomingInput.value = virtIn.deviceId;
+        }
+        if (!localStorage.getItem("parlance_out_in")) {
+          const realMic = inputs.find((d) => !isVirtualDeviceName(d.label) && d.deviceId !== "default") || inputs[0];
+          if (realMic) els.outgoingInput.value = realMic.deviceId;
+        }
+        if (!localStorage.getItem("parlance_out_out")) {
+          const virtOut = outputs.find((d) => /blackhole 16ch|cable-a input|cable input|blackhole/i.test(d.label));
+          if (virtOut) els.outgoingOutput.value = virtOut.deviceId;
+        }
+        if (!localStorage.getItem("parlance_in_out")) {
+          const realOut = outputs.find((d) => !isVirtualDeviceName(d.label) && /headphone|airpod|jabra|buds|speaker/i.test(d.label))
+            || outputs.find((d) => !isVirtualDeviceName(d.label));
+          if (realOut) els.incomingOutput.value = realOut.deviceId;
+        }
+        showError("");
+      } catch (err) {
+        showError("Microphone permission is needed so Parlance can see your audio devices: " + (err?.message || err));
+      }
+    }
+
+    // Encode Float32 PCM chunks to compact 8kHz mono PCM16 WAV Base64
+    function encodeWav8kBase64(chunks, inputSampleRate) {
+      let totalLen = 0;
+      for (const c of chunks) totalLen += c.length;
+      if (totalLen === 0) return "";
+      const merged = new Float32Array(totalLen);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.length;
+      }
+      const targetRate = 8000;
+      const ratio = inputSampleRate / targetRate;
+      const outLen = Math.max(1, Math.floor(merged.length / ratio));
+      const buffer = new ArrayBuffer(44 + outLen * 2);
+      const view = new DataView(buffer);
+      const writeStr = (pos, str) => {
+        for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
+      };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + outLen * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, targetRate, true);
+      view.setUint32(28, targetRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, outLen * 2, true);
+
+      let pos = 44;
+      for (let i = 0; i < outLen; i++) {
+        const s = Math.max(-1, Math.min(1, merged[Math.floor(i * ratio)] || 0));
+        view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        pos += 2;
+      }
+      const bytes = new Uint8Array(buffer);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    }
+
+    function setStatus(el, text, cls) {
+      el.textContent = text;
+      el.className = "status-tag" + (cls ? " " + cls : "");
+    }
+
+    function appendTranscript(speaker, originalText, translatedText, sourceLang, targetLang) {
+      if (transcriptHistory.length === 0) {
+        els.transcriptList.innerHTML = "";
+      }
+      const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      transcriptHistory.push({ speaker, originalText, translatedText, sourceLang, targetLang, time });
+
+      const div = document.createElement("div");
+      div.className = `turn ${speaker === "them" ? "them" : "you"}`;
+
+      const meta = document.createElement("div");
+      meta.className = "turn-meta";
+      const who = document.createElement("span");
+      who.textContent = speaker === "them"
+        ? `THEM (${sourceLang.toUpperCase()} → ${targetLang.toUpperCase()})`
+        : `YOU (${sourceLang.toUpperCase()} → ${targetLang.toUpperCase()})`;
+      const ts = document.createElement("span");
+      ts.textContent = time;
+      meta.appendChild(who);
+      meta.appendChild(ts);
+
+      const trans = document.createElement("div");
+      trans.className = "turn-translated";
+      trans.textContent = translatedText;
+
+      div.appendChild(meta);
+      div.appendChild(trans);
+
+      if (originalText && originalText !== translatedText) {
+        const orig = document.createElement("div");
+        orig.className = "turn-original";
+        orig.textContent = `Heard: ${originalText}`;
+        div.appendChild(orig);
+      }
+
+      els.transcriptList.appendChild(div);
+      els.transcriptList.scrollTop = els.transcriptList.scrollHeight;
+    }
+
+    // Queued Audio Output Player supporting setSinkId() to target Virtual Mic or Headphones
+    function createAudioPlayer(getSinkId, statusEl, idleLabel) {
+      const queue = [];
+      let playing = false;
+      let currentAudio = null;
+
+      async function playNext() {
+        if (playing || queue.length === 0) return;
+        playing = true;
+        const item = queue.shift();
+        setStatus(statusEl, "Speaking", "speaking");
+        try {
+          if (item.audioBase64) {
+            const audio = new Audio(`data:${item.mimeType || "audio/mpeg"};base64,${item.audioBase64}`);
+            currentAudio = audio;
+            const sinkId = getSinkId();
+            if (sinkId && typeof audio.setSinkId === "function") {
+              try {
+                await audio.setSinkId(sinkId);
+              } catch (sinkErr) {
+                console.warn("setSinkId failed:", sinkErr);
+              }
+            }
+            await new Promise((resolve) => {
+              const timeout = setTimeout(resolve, 14000);
+              audio.onended = () => { clearTimeout(timeout); resolve(); };
+              audio.onerror = () => { clearTimeout(timeout); resolve(); };
+              audio.play().catch(() => { clearTimeout(timeout); resolve(); });
+            });
+            currentAudio = null;
+          } else if (item.fallbackText && "speechSynthesis" in window) {
+            await new Promise((resolve) => {
+              const u = new SpeechSynthesisUtterance(item.fallbackText);
+              u.lang = item.lang === "hi" ? "hi-IN" : "en-US";
+              const timeout = setTimeout(resolve, 10000);
+              u.onend = () => { clearTimeout(timeout); resolve(); };
+              u.onerror = () => { clearTimeout(timeout); resolve(); };
+              window.speechSynthesis.speak(u);
+            });
+          }
+        } finally {
+          playing = false;
+          if (queue.length > 0) {
+            playNext();
+          } else if (bridgeRunning) {
+            setStatus(statusEl, idleLabel, "active");
+          } else {
+            setStatus(statusEl, "Idle", "");
+          }
+        }
+      }
+
+      return {
+        enqueue(audioBase64, mimeType, fallbackText, lang) {
+          queue.push({ audioBase64, mimeType, fallbackText, lang });
+          playNext();
+        },
+        stop() {
+          queue.length = 0;
+          if (currentAudio) {
+            try { currentAudio.pause(); } catch {}
+            currentAudio = null;
+          }
+        }
+      };
+    }
+
+    const incomingPlayer = createAudioPlayer(() => els.incomingOutput.value, els.incomingStatus, "Listening");
+    const outgoingPlayer = createAudioPlayer(() => els.outgoingOutput.value, els.outgoingStatus, "Listening");
+
+    async function callTranslateApi({ audioBase64, textInput, sourceLang, targetLang }) {
+      const resp = await fetch(`${API_BASE}/api/translate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audioBase64, textInput, sourceLang, targetLang, includeTts: true })
+      });
+      const json = await resp.json();
+      if (!resp.ok) {
+        throw new Error(json?.error || `Translation HTTP ${resp.status}`);
+      }
+      return json;
+    }
+
+    async function startChannel({ role, inputDeviceId, meterEl, statusEl, player, getSourceLang, getTargetLang, isMutedFn, passthroughSinkFn }) {
+      const constraints = {
+        audio: {
+          deviceId: inputDeviceId ? { exact: inputDeviceId } : undefined,
+          echoCancellation: role === "you",
+          noiseSuppression: role === "you",
+          autoGainControl: role === "you"
+        }
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+      // Optional low-volume passthrough of original call audio (Incoming channel only)
+      let passthroughAudio = null;
+      let passthroughGain = null;
+      if (role === "them" && passthroughSinkFn) {
+        const dest = audioCtx.createMediaStreamDestination();
+        passthroughGain = audioCtx.createGain();
+        passthroughGain.gain.value = els.passthroughOriginal.checked ? 0.15 : 0.0;
+        source.connect(passthroughGain);
+        passthroughGain.connect(dest);
+        passthroughAudio = new Audio();
+        passthroughAudio.srcObject = dest.stream;
+        const sinkId = passthroughSinkFn();
+        if (sinkId && typeof passthroughAudio.setSinkId === "function") {
+          try { await passthroughAudio.setSinkId(sinkId); } catch {}
+        }
+        passthroughAudio.play().catch(() => {});
+      }
+
+      let chunks = [];
+      let speaking = false;
+      let speechFrames = 0;
+      let silenceFrames = 0;
+      let flushing = false;
+      const sampleRate = audioCtx.sampleRate;
+      const maxFrames = Math.ceil((sampleRate * 2.8) / 4096);
+      const silenceFlushFrames = Math.max(3, Math.ceil((sampleRate * 0.34) / 4096));
+
+      setStatus(statusEl, "Listening", "active");
+
+      async function flushSpeech(capturedChunks) {
+        if (flushing || capturedChunks.length === 0) return;
+        flushing = true;
+        setStatus(statusEl, "Translating", "busy");
+        try {
+          const wavBase64 = encodeWav8kBase64(capturedChunks, sampleRate);
+          if (!wavBase64) return;
+          const sourceLang = getSourceLang();
+          const targetLang = getTargetLang();
+          const result = await callTranslateApi({ audioBase64: wavBase64, textInput: null, sourceLang, targetLang });
+          if (result.translatedText) {
+            showError("");
+            appendTranscript(role, result.transcript, result.translatedText, sourceLang, targetLang);
+            player.enqueue(result.ttsAudioBase64, result.ttsMimeType, result.translatedText, targetLang);
+          }
+        } catch (err) {
+          showError(err?.message || "Translation failed.");
+        } finally {
+          flushing = false;
+          if (bridgeRunning && statusEl.textContent === "Translating") {
+            setStatus(statusEl, "Listening", "active");
+          }
+        }
+      }
+
+      processor.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        const out = ev.outputBuffer.getChannelData(0);
+        out.fill(0); // Never leak raw capture directly to default speaker
+
+        if (!bridgeRunning || (isMutedFn && isMutedFn())) {
+          meterEl.style.width = "0%";
+          return;
+        }
+
+        let sum = 0;
+        for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+        const rms = Math.sqrt(sum / input.length);
+        const pct = Math.min(100, Math.round(rms * 420));
+        meterEl.style.width = pct + "%";
+
+        const threshold = role === "them" ? 0.011 : 0.016;
+        if (rms > threshold) {
+          speaking = true;
+          speechFrames += 1;
+          silenceFrames = 0;
+          chunks.push(new Float32Array(input));
+          if (chunks.length >= maxFrames && speechFrames >= 3) {
+            const batch = chunks;
+            chunks = [];
+            speechFrames = 0;
+            silenceFrames = 0;
+            flushSpeech(batch);
+          }
+        } else if (speaking) {
+          chunks.push(new Float32Array(input));
+          silenceFrames += 1;
+          if (silenceFrames >= silenceFlushFrames) {
+            const batch = chunks;
+            const valid = speechFrames >= 3;
+            chunks = [];
+            speaking = false;
+            speechFrames = 0;
+            silenceFrames = 0;
+            if (valid) flushSpeech(batch);
+          }
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      return {
+        setPassthroughGain(v) {
+          if (passthroughGain) passthroughGain.gain.value = v;
+        },
+        stop() {
+          try { processor.disconnect(); } catch {}
+          try { source.disconnect(); } catch {}
+          try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+          try { audioCtx.close(); } catch {}
+          if (passthroughAudio) {
+            try { passthroughAudio.pause(); passthroughAudio.srcObject = null; } catch {}
+          }
+          meterEl.style.width = "0%";
+          setStatus(statusEl, "Idle", "");
+        }
+      };
+    }
+
+    async function startBridge() {
+      showError("");
+      if (!els.incomingEnabled.checked && !els.outgoingEnabled.checked) {
+        showError("Enable at least one channel (Incoming or Outgoing) before starting.");
+        return;
+      }
+      bridgeRunning = true;
+      myMicMuted = false;
+      els.toggleBridgeBtn.textContent = "Stop Live Bridge";
+      els.toggleBridgeBtn.className = "btn btn-danger";
+      els.muteMyMicBtn.style.display = "inline-flex";
+      els.muteMyMicBtn.textContent = "Mute My Mic";
+
+      try {
+        if (els.incomingEnabled.checked) {
+          incomingChannel = await startChannel({
+            role: "them",
+            inputDeviceId: els.incomingInput.value,
+            meterEl: els.incomingMeter,
+            statusEl: els.incomingStatus,
+            player: incomingPlayer,
+            getSourceLang: () => els.peerLang.value,
+            getTargetLang: () => els.myLang.value,
+            passthroughSinkFn: () => els.incomingOutput.value
+          });
+        }
+        if (els.outgoingEnabled.checked) {
+          outgoingChannel = await startChannel({
+            role: "you",
+            inputDeviceId: els.outgoingInput.value,
+            meterEl: els.outgoingMeter,
+            statusEl: els.outgoingStatus,
+            player: outgoingPlayer,
+            getSourceLang: () => els.myLang.value,
+            getTargetLang: () => els.peerLang.value,
+            isMutedFn: () => myMicMuted
+          });
+        }
+      } catch (err) {
+        stopBridge();
+        showError("Could not start audio capture: " + (err?.message || err));
+      }
+    }
+
+    function stopBridge() {
+      bridgeRunning = false;
+      if (incomingChannel) { incomingChannel.stop(); incomingChannel = null; }
+      if (outgoingChannel) { outgoingChannel.stop(); outgoingChannel = null; }
+      incomingPlayer.stop();
+      outgoingPlayer.stop();
+      els.toggleBridgeBtn.textContent = "Start Live Translation Bridge";
+      els.toggleBridgeBtn.className = "btn btn-primary";
+      els.muteMyMicBtn.style.display = "none";
+    }
+
+    // Event wiring
+    els.toggleBridgeBtn.addEventListener("click", () => {
+      if (bridgeRunning) stopBridge();
+      else startBridge();
+    });
+
+    els.muteMyMicBtn.addEventListener("click", () => {
+      myMicMuted = !myMicMuted;
+      els.muteMyMicBtn.textContent = myMicMuted ? "Unmute My Mic" : "Mute My Mic";
+      setStatus(els.outgoingStatus, myMicMuted ? "Muted" : "Listening", myMicMuted ? "" : "active");
+    });
+
+    els.passthroughOriginal.addEventListener("change", () => {
+      if (incomingChannel) {
+        incomingChannel.setPassthroughGain(els.passthroughOriginal.checked ? 0.15 : 0.0);
+      }
+    });
+
+    els.guideBtn.addEventListener("click", () => els.guideBox.classList.toggle("open"));
+    els.closeGuideBtn.addEventListener("click", () => els.guideBox.classList.remove("open"));
+    els.refreshDevicesBtn.addEventListener("click", () => loadAudioDevices(true));
+
+    els.swapLangBtn.addEventListener("click", () => {
+      if (els.peerLang.value === "auto") return;
+      const a = els.myLang.value;
+      els.myLang.value = els.peerLang.value;
+      els.peerLang.value = a;
+      localStorage.setItem("parlance_myLang", els.myLang.value);
+      localStorage.setItem("parlance_peerLang", els.peerLang.value);
+    });
+
+    for (const [el, key] of [
+      [els.myLang, "parlance_myLang"],
+      [els.peerLang, "parlance_peerLang"],
+      [els.incomingInput, "parlance_in_in"],
+      [els.incomingOutput, "parlance_in_out"],
+      [els.outgoingInput, "parlance_out_in"],
+      [els.outgoingOutput, "parlance_out_out"]
+    ]) {
+      el.addEventListener("change", () => localStorage.setItem(key, el.value));
+    }
+
+    els.testIncomingBtn.addEventListener("click", async () => {
+      try {
+        showError("");
+        const result = await callTranslateApi({
+          audioBase64: null,
+          textInput: "Parlance headphones audio routing is working cleanly.",
+          sourceLang: "en",
+          targetLang: els.myLang.value
+        });
+        if (result.translatedText) {
+          incomingPlayer.enqueue(result.ttsAudioBase64, result.ttsMimeType, result.translatedText, els.myLang.value);
+        }
+      } catch (err) {
+        showError(err?.message || "Headphone test failed.");
+      }
+    });
+
+    async function sendQuickSay() {
+      const text = els.quickSayInput.value.trim();
+      if (!text) return;
+      els.quickSayInput.value = "";
+      try {
+        showError("");
+        const sourceLang = els.myLang.value;
+        const targetLang = els.peerLang.value === "auto" ? "en" : els.peerLang.value;
+        const result = await callTranslateApi({ audioBase64: null, textInput: text, sourceLang, targetLang });
+        if (result.translatedText) {
+          appendTranscript("you", text, result.translatedText, sourceLang, targetLang);
+          outgoingPlayer.enqueue(result.ttsAudioBase64, result.ttsMimeType, result.translatedText, targetLang);
+        }
+      } catch (err) {
+        showError(err?.message || "Quick speak failed.");
+      }
+    }
+
+    els.quickSayBtn.addEventListener("click", sendQuickSay);
+    els.quickSayInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendQuickSay();
+    });
+
+    els.copyTranscriptBtn.addEventListener("click", async () => {
+      const text = transcriptHistory
+        .map((t) => `[${t.time}] ${t.speaker === "them" ? "THEM" : "YOU"}: ${t.translatedText}${t.originalText ? ` (${t.originalText})` : ""}`)
+        .join("\n");
+      if (text) {
+        await navigator.clipboard.writeText(text).catch(() => {});
+        els.copyTranscriptBtn.textContent = "Copied!";
+        setTimeout(() => { els.copyTranscriptBtn.textContent = "Copy"; }, 1400);
+      }
+    });
+
+    els.clearTranscriptBtn.addEventListener("click", () => {
+      transcriptHistory.length = 0;
+      els.transcriptList.innerHTML = `<div class="empty-state">Transcript cleared.</div>`;
+    });
+
+    populateLanguages();
+    checkHealth();
+    loadAudioDevices(false);
+  </script>
+</body>
+</html>
 
