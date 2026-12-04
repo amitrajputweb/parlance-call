@@ -17,17 +17,17 @@
     }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { margin: 0; background: var(--bg); color: var(--ink); min-height: 100vh; display: flex; justify-content: center; }
-    .wrap { width: 100%; max-width: 460px; padding: 20px 18px; display: flex; flex-direction: column; justify-content: space-between; min-height: 100vh; gap: 16px; }
-    .top { text-align: center; padding-top: 12px; }
-    .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 999px; background: rgba(59,130,246,0.16); color: #93C5FD; margin-bottom: 10px; }
+    .wrap { width: 100%; max-width: 460px; padding: 20px 18px; display: flex; flex-direction: column; justify-content: space-between; min-height: 100vh; gap: 14px; }
+    .top { text-align: center; padding-top: 8px; }
+    .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 999px; background: rgba(59,130,246,0.16); color: #93C5FD; margin-bottom: 8px; }
     .badge.live { background: rgba(16,185,129,0.18); color: #6EE7B7; }
     .badge.err { background: rgba(239,68,68,0.2); color: #FCA5A5; }
     h1 { font-size: 24px; margin: 0; letter-spacing: -0.02em; }
     p.sub { font-size: 14px; color: var(--muted); margin: 6px 0 0; }
 
-    .center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; flex: 1; }
+    .center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; flex: 1; }
     .orb {
-      width: 148px; height: 148px; border-radius: 50%;
+      width: 144px; height: 144px; border-radius: 50%;
       background: radial-gradient(circle at 35% 35%, #60A5FA, #1D4ED8);
       box-shadow: 0 0 40px rgba(59,130,246,0.35);
       display: flex; align-items: center; justify-content: center;
@@ -48,11 +48,15 @@
       box-shadow: none;
     }
     .state-label { font-size: 16px; font-weight: 600; color: var(--ink); text-align: center; }
+    .live-sub {
+      min-height: 22px; max-width: 92%; text-align: center; font-size: 14px;
+      color: #6EE7B7; line-height: 1.35; padding: 0 8px;
+    }
     .meter-bar { width: 160px; height: 6px; border-radius: 999px; background: rgba(148,163,184,0.18); overflow: hidden; }
     .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #60A5FA, #34D399); transition: width 0.06s linear; }
     .timer { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-    .controls { display: flex; flex-direction: column; gap: 12px; padding-bottom: 12px; }
+    .controls { display: flex; flex-direction: column; gap: 10px; padding-bottom: 10px; }
     .btn-row { display: flex; gap: 12px; }
     button { border: 0; border-radius: 16px; padding: 15px 18px; font-size: 16px; font-weight: 600; cursor: pointer; }
     .btn-primary { background: var(--green); color: #fff; width: 100%; }
@@ -81,6 +85,7 @@
     <div class="center">
       <div class="orb" id="voiceOrb">🎙️</div>
       <div class="state-label" id="stateLabel">Tap Join Call to start talking</div>
+      <div class="live-sub" id="liveSub"></div>
       <div class="meter-bar hidden" id="meterBar"><div class="meter-fill" id="meterFill"></div></div>
       <div class="timer hidden" id="callTimer">00:00</div>
     </div>
@@ -110,6 +115,7 @@
       const langSummary = document.getElementById("langSummary");
       const voiceOrb = document.getElementById("voiceOrb");
       const stateLabel = document.getElementById("stateLabel");
+      const liveSub = document.getElementById("liveSub");
       const meterBar = document.getElementById("meterBar");
       const meterFill = document.getElementById("meterFill");
       const callTimer = document.getElementById("callTimer");
@@ -129,12 +135,18 @@
         ur: "ur-PK", bn: "bn-IN", ta: "ta-IN"
       };
 
+      // Persistent unlocked <audio> player so MP3 TTS plays reliably on Android Chrome & iOS Safari
+      const ttsAudioEl = new Audio();
+      ttsAudioEl.playsInline = true;
+
       let ws = null;
       let shouldReconnect = false;
       let keepaliveTimer = null;
       let durationTimer = null;
       let callSeconds = 0;
 
+      let recognition = null;
+      let usingSpeechRec = false;
       let audioCtx = null;
       let mediaStream = null;
       let processor = null;
@@ -143,12 +155,13 @@
       let speechQueue = [];
       let captionsVisible = false;
 
-      // Time-based ultra-fast VAD (works identically at 8kHz, 16kHz, 44.1kHz, and 48kHz!)
+      // Adaptive noise-floor WAV VAD (fallback when browser lacks SpeechRecognition)
       let vadChunks = [];
       let vadActive = false;
       let vadStartMs = 0;
       let vadLastVoiceMs = 0;
       let vadSpeechFrames = 0;
+      let noiseFloor = 0.006;
       let currentSampleRate = 48000;
 
       function setStatus(text, kind) {
@@ -158,6 +171,7 @@
 
       function addCaption(isPeer, text) {
         if (!text) return;
+        liveSub.textContent = (isPeer ? "🔊 " : "You: ") + text;
         const p = document.createElement("div");
         p.className = "cap-line" + (isPeer ? " peer" : "");
         p.textContent = (isPeer ? "Caller: " : "You: ") + text;
@@ -167,7 +181,16 @@
         }
       }
 
-      function unlockMobileSpeech() {
+      function unlockMobileAudio() {
+        // Unlock both HTMLAudioElement (for server MP3 TTS) and Web SpeechSynthesis on tap
+        try {
+          ttsAudioEl.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+          ttsAudioEl.volume = 0.01;
+          ttsAudioEl.play().then(() => {
+            ttsAudioEl.pause();
+            ttsAudioEl.volume = 1.0;
+          }).catch(() => { ttsAudioEl.volume = 1.0; });
+        } catch (_) {}
         if ("speechSynthesis" in window) {
           try {
             window.speechSynthesis.cancel();
@@ -181,7 +204,7 @@
       function playNextSpeech() {
         if (isPeerSpeaking || speechQueue.length === 0) return;
         const item = speechQueue.shift();
-        if (!item || !item.text || !("speechSynthesis" in window)) return;
+        if (!item || !item.text) return;
 
         isPeerSpeaking = true;
         voiceOrb.classList.add("speaking");
@@ -209,20 +232,48 @@
           }
         };
 
+        // Prefer crisp server-generated MP3 TTS (guaranteed Hindi/English audio on EVERY mobile browser!)
+        if (item.ttsAudioBase64) {
+          try {
+            ttsAudioEl.onended = finish;
+            ttsAudioEl.onerror = function () {
+              // Fall back to browser speechSynthesis if MP3 fails
+              speakWithBrowserTTS(item, finish);
+            };
+            ttsAudioEl.src = "data:audio/mpeg;base64," + item.ttsAudioBase64;
+            ttsAudioEl.volume = 1.0;
+            ttsAudioEl.playbackRate = 1.08;
+            hardTimer = setTimeout(finish, Math.max(2500, Math.min(9000, item.text.length * 90 + 1500)));
+            ttsAudioEl.play().catch(function () {
+              clearTimeout(hardTimer);
+              speakWithBrowserTTS(item, finish);
+            });
+            return;
+          } catch (_) {}
+        }
+        speakWithBrowserTTS(item, finish);
+      }
+
+      function speakWithBrowserTTS(item, finish) {
+        if (!("speechSynthesis" in window)) {
+          finish();
+          return;
+        }
         try {
           const u = new SpeechSynthesisUtterance(item.text);
           u.lang = LOCALE_MAP[item.lang] || item.lang || "en-US";
-          u.rate = 1.12;
+          u.rate = 1.1;
           u.onend = finish;
           u.onerror = finish;
           window.speechSynthesis.speak(u);
 
           const startedAt = Date.now();
-          // Tight watchdog so Guest's mic NEVER stays locked for long on Safari/Android
-          const maxMs = Math.max(1600, Math.min(4800, item.text.length * 70 + 700));
-          hardTimer = setTimeout(finish, maxMs);
-          pollTimer = setInterval(function () {
+          const maxMs = Math.max(1800, Math.min(5500, item.text.length * 75 + 900));
+          const hardTimer = setTimeout(finish, maxMs);
+          const pollTimer = setInterval(function () {
             if (Date.now() - startedAt > 400 && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+              clearInterval(pollTimer);
+              clearTimeout(hardTimer);
               finish();
             }
           }, 150);
@@ -231,22 +282,18 @@
         }
       }
 
-      function enqueueSpeech(text, lang) {
+      function enqueueSpeech(text, lang, ttsAudioBase64) {
         if (!text) return;
         if (speechQueue.length >= 2) speechQueue.shift();
-        speechQueue.push({ text, lang });
+        speechQueue.push({ text, lang, ttsAudioBase64 });
         playNextSpeech();
       }
 
-      // Encode clean 16kHz mono PCM16 WAV (Whisper's native sample rate -> higher accuracy & fast upload)
       function encodeWav16k(chunks, inputSampleRate) {
         const totalLen = chunks.reduce((sum, c) => sum + c.length, 0);
         const merged = new Float32Array(totalLen);
         let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.length;
-        }
+        for (const c of chunks) { merged.set(c, offset); offset += c.length; }
         const targetRate = 16000;
         const ratio = inputSampleRate / targetRate;
         const outLen = Math.max(1, Math.floor(merged.length / ratio));
@@ -284,7 +331,7 @@
       function flushVadBuffer(force) {
         if (vadChunks.length === 0) return;
         const chunksToSend = vadChunks;
-        const isValidSpeech = force || vadSpeechFrames >= 2;
+        const isValidSpeech = force || vadSpeechFrames >= 4;
         vadChunks = [];
         vadActive = false;
         vadStartMs = 0;
@@ -301,12 +348,73 @@
               if (!isPeerSpeaking && !isMuted && stateLabel.textContent === "Translating…") {
                 stateLabel.textContent = "Listening…";
               }
-            }, 650);
+            }, 800);
           }
         }
       }
 
+      // Fast Path: Native Browser SpeechRecognition (ZERO Groq Whisper RPM used + sub-second latency!)
+      function tryStartSpeechRecognition() {
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) return false;
+        try {
+          recognition = new SR();
+          recognition.lang = LOCALE_MAP[myLang] || "en-US";
+          recognition.continuous = true;
+          recognition.interimResults = true;
+
+          recognition.onresult = function (event) {
+            if (isMuted || isPeerSpeaking || !ws || ws.readyState !== WebSocket.OPEN) return;
+            for (let i = event.resultIndex; i < event.results.length; i++) {
+              const res = event.results[i];
+              const text = String(res[0]?.transcript || "").trim();
+              if (!text) continue;
+              if (res.isFinal) {
+                voiceOrb.classList.remove("listening-voice");
+                ws.send(JSON.stringify({ type: "text", text }));
+                stateLabel.textContent = "Sent ✓";
+                setTimeout(function () {
+                  if (!isPeerSpeaking && !isMuted) stateLabel.textContent = "Listening…";
+                }, 500);
+              } else {
+                voiceOrb.classList.add("listening-voice");
+                liveSub.textContent = "Listening: " + text;
+              }
+            }
+          };
+
+          recognition.onerror = function (ev) {
+            if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+              usingSpeechRec = false;
+            }
+          };
+
+          recognition.onend = function () {
+            if (shouldReconnect && usingSpeechRec) {
+              setTimeout(function () {
+                if (shouldReconnect && usingSpeechRec && recognition) {
+                  try { recognition.start(); } catch (_) {}
+                }
+              }, 250);
+            }
+          };
+
+          recognition.start();
+          usingSpeechRec = true;
+          return true;
+        } catch (_) {
+          usingSpeechRec = false;
+          return false;
+        }
+      }
+
       async function startContinuousMic() {
+        // On Android Chrome / Desktop Chrome, SpeechRecognition uses ZERO Whisper quota and is sub-second!
+        if (tryStartSpeechRecognition()) {
+          return;
+        }
+
+        // Fallback (iOS Safari): Adaptive noise-floor WAV VAD so room fans/AC never spam Whisper
         mediaStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         });
@@ -333,11 +441,12 @@
           let sumSq = 0;
           for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
           const rms = Math.sqrt(sumSq / input.length);
-          meterFill.style.width = Math.min(100, Math.round(rms * 550)) + "%";
+          meterFill.style.width = Math.min(100, Math.round(rms * 500)) + "%";
 
+          const dynamicThreshold = Math.max(0.016, Math.min(0.06, noiseFloor * 2.8));
           const now = Date.now();
-          // Sensitive 0.006 threshold picks up normal mobile speech clearly without shouting
-          if (rms > 0.006) {
+
+          if (rms > dynamicThreshold) {
             if (!vadActive) {
               vadActive = true;
               vadStartMs = now;
@@ -348,15 +457,18 @@
             vadLastVoiceMs = now;
             vadSpeechFrames += 1;
             vadChunks.push(new Float32Array(input));
-            // Real-time wall-clock cap: 1.8s continuous speech -> immediate flush!
-            if (now - vadStartMs >= 1800) {
+            if (now - vadStartMs >= 3400) {
               flushVadBuffer(false);
             }
-          } else if (vadActive) {
-            vadChunks.push(new Float32Array(input));
-            // Real-time 260ms silence -> immediate flush regardless of sampleRate!
-            if (now - vadLastVoiceMs >= 260 || now - vadStartMs >= 1800) {
-              flushVadBuffer(false);
+          } else {
+            // Smoothly adapt ambient room noise floor when not speaking
+            if (!vadActive) {
+              noiseFloor = noiseFloor * 0.94 + rms * 0.06;
+            } else {
+              vadChunks.push(new Float32Array(input));
+              if (now - vadLastVoiceMs >= 450 || now - vadStartMs >= 3400) {
+                flushVadBuffer(false);
+              }
             }
           }
         };
@@ -375,6 +487,9 @@
       });
 
       function stopMic() {
+        usingSpeechRec = false;
+        try { if (recognition) recognition.stop(); } catch (_) {}
+        recognition = null;
         try { if (processor) processor.disconnect(); } catch (_) {}
         try { if (audioCtx) audioCtx.close(); } catch (_) {}
         try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
@@ -417,7 +532,7 @@
               if (fromCaller) {
                 const lang = msg.targetLang || myLang;
                 addCaption(true, msg.translatedText || "");
-                enqueueSpeech(msg.translatedText || "", lang);
+                enqueueSpeech(msg.translatedText || "", lang, msg.ttsAudioBase64 || null);
               } else {
                 addCaption(false, msg.translatedText || "");
               }
@@ -439,7 +554,7 @@
       }
 
       joinBtn.addEventListener("click", async function () {
-        unlockMobileSpeech();
+        unlockMobileAudio();
         try {
           await startContinuousMic();
         } catch (_) {
@@ -451,7 +566,7 @@
         activeBtns.classList.remove("hidden");
         toggleCaptionsBtn.classList.remove("hidden");
         callTimer.classList.remove("hidden");
-        meterBar.classList.remove("hidden");
+        if (!usingSpeechRec) meterBar.classList.remove("hidden");
         callSeconds = 0;
         clearInterval(durationTimer);
         durationTimer = setInterval(function () {
@@ -483,6 +598,7 @@
         clearInterval(keepaliveTimer);
         clearInterval(durationTimer);
         stopMic();
+        try { ttsAudioEl.pause(); } catch (_) {}
         if ("speechSynthesis" in window) window.speechSynthesis.cancel();
         if (ws) ws.close();
         activeBtns.classList.add("hidden");
@@ -490,6 +606,7 @@
         captionsBox.classList.add("hidden");
         callTimer.classList.add("hidden");
         meterBar.classList.add("hidden");
+        liveSub.textContent = "";
         joinBtn.classList.remove("hidden");
         stateLabel.textContent = "Call ended";
         setStatus("Ended", "");
