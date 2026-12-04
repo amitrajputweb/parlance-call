@@ -193,18 +193,20 @@ function isSilentWavBase64(b64) {
     const sampleCount = Math.floor((buf.length - pcmOffset) / 2);
     if (sampleCount <= 0) return true;
     const durationMs = (sampleCount / Math.max(8000, sampleRate)) * 1000;
-    // Groq Whisper rejects audio shorter than ~100ms; skip sub-180ms clicks cleanly
-    if (durationMs < 180) return true;
+    // Skip short clicks (< 260ms) so background taps never burn Groq's 20 RPM Whisper quota
+    if (durationMs < 260) return true;
     let sumSq = 0;
+    let peak = 0;
     const step = Math.max(1, Math.floor(sampleCount / 800));
     let counted = 0;
     for (let i = 0; i < sampleCount; i += step) {
-      const s = buf.readInt16LE(pcmOffset + i * 2) / 32768;
+      const s = Math.abs(buf.readInt16LE(pcmOffset + i * 2) / 32768);
+      if (s > peak) peak = s;
       sumSq += s * s;
       counted += 1;
     }
     const rms = Math.sqrt(sumSq / Math.max(1, counted));
-    return rms < 0.0018;
+    return rms < 0.005 || peak < 0.02;
   } catch {
     return false;
   }
@@ -377,12 +379,36 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
     }
     if (resp.status === 429) {
       sawRateLimit = true;
-      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
+      const retrySec = Math.min(8, Math.max(2, Number(resp.headers.get("retry-after")) || 3));
+      rateLimitedModels.set(`groq:${model}`, Date.now() + retrySec * 1000);
       continue;
     }
   }
   if (sawRateLimit) {
-    throw new Error("Groq speech rate limit reached briefly. Wait a few seconds and speak again.");
+    // Brief single retry after short backoff before giving up (handles burst 20 RPM smoothly)
+    await new Promise((r) => setTimeout(r, 1800));
+    const retryModel = cachedGroqWhisperModel || candidates[0];
+    if (retryModel) {
+      const form = new FormData();
+      form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "audio.wav");
+      form.append("model", retryModel);
+      form.append("response_format", "json");
+      form.append("temperature", "0");
+      if (langHint) form.append("language", langHint);
+      const retryResp = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+        body: form
+      });
+      if (retryResp.ok) {
+        const json = await retryResp.json();
+        const text = String(json?.text || "").trim();
+        const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+        if (text && !WHISPER_HALLUCINATION_PHRASES.has(normalized)) return text;
+        return "";
+      }
+    }
+    throw new Error("Groq speech rate limit reached briefly. Pause 2 seconds and speak again.");
   }
   throw lastErr || new Error("Groq speech transcription failed.");
 }
@@ -454,12 +480,13 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
     }
     if (resp.status === 429) {
       sawRateLimit = true;
-      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 1000);
+      const retrySec = Math.min(8, Math.max(2, Number(resp.headers.get("retry-after")) || 3));
+      rateLimitedModels.set(`groq:${model}`, Date.now() + retrySec * 1000);
       continue;
     }
   }
   if (sawRateLimit) {
-    throw new Error("Groq translation rate limit reached briefly. Wait a few seconds and try again.");
+    throw new Error("Groq translation rate limit reached briefly. Pause 2 seconds and try again.");
   }
   throw lastErr || new Error("Groq translation failed.");
 }
@@ -1210,8 +1237,21 @@ function handleRoomSocket(ws, roomId, params) {
         targetLang
       };
 
+      // Send immediately to Host iPhone (speaks via native AVSpeechSynthesizer with zero extra delay)
       sendJson(room.hostWs, payload);
-      sendJson(room.guestWs, payload);
+
+      // For Guest browser, attach crisp MP3 TTS when Host spoke so Hindi/English ALWAYS plays loudly on every phone
+      if (room.guestWs && room.guestWs.readyState === 1) {
+        if (role !== "guest") {
+          const mp3Buf = await synthesizeTtsMp3Buffer(result.translatedText, targetLang);
+          sendJson(room.guestWs, {
+            ...payload,
+            ttsAudioBase64: mp3Buf ? mp3Buf.toString("base64") : null
+          });
+        } else {
+          sendJson(room.guestWs, payload);
+        }
+      }
 
       // If this room is bridged to a real Twilio phone call and Host spoke -> speak translated audio into the phone call!
       if (role === "host" && room.twilioCallSid) {
