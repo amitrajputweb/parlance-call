@@ -537,6 +537,14 @@ app.post("/api/calls/hangup", requireAccessToken, async (req, res) => {
   res.json({ ok: true });
 });
 
+function buildGatherFallbackXml(baseUrl, roomId, room, guestLang) {
+  const gatherLang = TWILIO_SAY_LANG[guestLang] || "en-US";
+  const secretParam = room?.webhookSecret ? `&s=${encodeURIComponent(room.webhookSecret)}` : "";
+  const gatherUrl = `${baseUrl}/api/twilio/gather?roomId=${encodeURIComponent(roomId)}${secretParam}`;
+  return `<Gather input="speech" speechTimeout="auto" timeout="6" language="${escapeXml(gatherLang)}" action="${escapeXml(gatherUrl)}" method="POST" />` +
+    `<Redirect method="POST">${escapeXml(gatherUrl)}</Redirect>`;
+}
+
 app.all("/api/twilio/twiml", (req, res) => {
   const roomId = String(req.query.roomId || "");
   if (!isValidRoomId(roomId)) {
@@ -548,6 +556,9 @@ app.all("/api/twilio/twiml", (req, res) => {
   }
   if (room && req.body?.CallSid) {
     room.twilioCallSid = String(req.body.CallSid);
+  }
+  if (room) {
+    sendJson(room.hostWs, { type: "peer_joined", role: "phone" });
   }
   const hostLang = room?.hostLang || sanitizeLang(req.query.hostLang, "hi");
   const guestLang = room?.guestLang || sanitizeLang(req.query.guestLang, "en");
@@ -563,6 +574,7 @@ app.all("/api/twilio/twiml", (req, res) => {
     `<Parameter name="hostLang" value="${escapeXml(hostLang)}" />` +
     `<Parameter name="guestLang" value="${escapeXml(guestLang)}" />` +
     `</Stream></Connect>` +
+    buildGatherFallbackXml(baseUrl, roomId, room, guestLang) +
     `</Response>`;
   res.type("text/xml").send(xml);
 });
@@ -594,6 +606,62 @@ app.all("/api/twilio/speak", (req, res) => {
     `<Parameter name="hostLang" value="${escapeXml(hostLang)}" />` +
     `<Parameter name="guestLang" value="${escapeXml(guestLang)}" />` +
     `</Stream></Connect>` +
+    buildGatherFallbackXml(baseUrl, roomId, room, guestLang) +
+    `</Response>`;
+  res.type("text/xml").send(xml);
+});
+
+app.all("/api/twilio/gather", async (req, res) => {
+  const roomId = String(req.query.roomId || "");
+  if (!isValidRoomId(roomId)) {
+    return res.status(400).type("text/xml").send("<Response><Hangup/></Response>");
+  }
+  const room = rooms.get(roomId);
+  if (!verifyTwilioRequest(req, room)) {
+    return res.status(403).send("Invalid Twilio signature");
+  }
+  if (!room) {
+    return res.type("text/xml").send("<Response><Hangup/></Response>");
+  }
+  if (req.body?.CallSid) {
+    room.twilioCallSid = String(req.body.CallSid);
+  }
+  sendJson(room.hostWs, { type: "peer_joined", role: "phone" });
+
+  const speechText = String(req.body?.SpeechResult || "").trim();
+  if (speechText) {
+    try {
+      const result = await translateWithGemini({
+        audioBase64: null,
+        textInput: speechText,
+        sourceLang: room.guestLang,
+        targetLang: room.hostLang
+      });
+      if (result.translatedText) {
+        sendJson(room.hostWs, {
+          type: "turn",
+          speaker: "phone",
+          originalText: speechText,
+          translatedText: result.translatedText,
+          sourceLang: room.guestLang,
+          targetLang: room.hostLang
+        });
+      }
+    } catch (err) {
+      sendJson(room.hostWs, { type: "error", message: err?.message || "Translation failed" });
+    }
+  }
+
+  const pending = room.pendingSay;
+  room.pendingSay = null;
+  const sayTag = pending?.text
+    ? `<Say language="${escapeXml(pending.lang || "en-US")}">${escapeXml(pending.text)}</Say>`
+    : "";
+  const baseUrl = getPublicBaseUrl(req);
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<Response>` +
+    sayTag +
+    buildGatherFallbackXml(baseUrl, roomId, room, room.guestLang) +
     `</Response>`;
   res.type("text/xml").send(xml);
 });
