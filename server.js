@@ -241,13 +241,74 @@ async function discoverFlashModels() {
   }
 }
 
-// MARK: - Groq Speech-to-Text (Whisper) + Translation (Llama) Engine
+// MARK: - Groq Speech-to-Text (Whisper) + Translation (LLM) Engine with Live Model Auto-Discovery
 
 const WHISPER_HALLUCINATION_PHRASES = new Set([
   "thanks for watching", "thank you for watching", "subscribe",
   "like and subscribe", "subtitles by", "amara.org",
   "mbc", "music", "applause", "silence"
 ]);
+
+let cachedGroqWhisperModel = null;
+let cachedGroqChatModel = null;
+let groqModelsCache = { fetchedAt: 0, whisper: [], chat: [] };
+
+async function discoverGroqModels(forceRefresh = false) {
+  if (!GROQ_API_KEY) return { whisper: [], chat: [] };
+  const now = Date.now();
+  if (!forceRefresh && groqModelsCache.fetchedAt && now - groqModelsCache.fetchedAt < 10 * 60 * 1000 && groqModelsCache.chat.length > 0) {
+    return groqModelsCache;
+  }
+  try {
+    const resp = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}` }
+    });
+    if (!resp.ok) return groqModelsCache;
+    const json = await resp.json();
+    const activeIds = (json?.data || [])
+      .filter((m) => m && m.id && m.active !== false)
+      .map((m) => String(m.id));
+
+    const whisper = activeIds
+      .filter((id) => id.toLowerCase().includes("whisper"))
+      .sort((a, b) => {
+        const at = a.toLowerCase().includes("turbo") ? 0 : 1;
+        const bt = b.toLowerCase().includes("turbo") ? 0 : 1;
+        return at - bt || a.localeCompare(b);
+      });
+
+    const chat = activeIds
+      .filter((id) => {
+        const l = id.toLowerCase();
+        return !l.includes("whisper") &&
+          !l.includes("tts") &&
+          !l.includes("playai") &&
+          !l.includes("orpheus") &&
+          !l.includes("guard") &&
+          !l.includes("embed") &&
+          !l.includes("compound") &&
+          !l.includes("vision") &&
+          !l.includes("audio");
+      })
+      .sort((a, b) => {
+        const score = (id) => {
+          const l = id.toLowerCase();
+          if (l.includes("instant") || l.includes("8b")) return 0;
+          if (l.includes("scout") || l.includes("20b") || l.includes("flash") || l.includes("mini")) return 1;
+          if (l.includes("llama") || l.includes("qwen") || l.includes("gpt-oss")) return 2;
+          return 3;
+        };
+        return score(a) - score(b) || a.localeCompare(b);
+      });
+
+    groqModelsCache = { fetchedAt: now, whisper, chat };
+    console.log("[Groq] Discovered models — whisper:", whisper.slice(0, 3), "chat:", chat.slice(0, 5));
+    return groqModelsCache;
+  } catch (e) {
+    console.warn("[Groq] Model discovery failed:", e?.message || e);
+    return groqModelsCache;
+  }
+}
 
 function groqWhisperLangHint(code) {
   if (!code || code === "auto" || code === "hinglish") return null;
@@ -259,12 +320,22 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
   const wavBuf = Buffer.from(String(audioBase64 || ""), "base64");
   const langHint = groqWhisperLangHint(sourceLang);
   const now = Date.now();
-  const models = GROQ_WHISPER_MODELS.filter((m) => (rateLimitedModels.get(`groq:${m}`) || 0) <= now);
-  if (models.length === 0) models.push(...GROQ_WHISPER_MODELS);
+
+  const discovered = await discoverGroqModels(false);
+  const candidates = [];
+  if (cachedGroqWhisperModel && (rateLimitedModels.get(`groq:${cachedGroqWhisperModel}`) || 0) <= now) {
+    candidates.push(cachedGroqWhisperModel);
+  }
+  for (const m of [...discovered.whisper, ...GROQ_WHISPER_MODELS]) {
+    if (!candidates.includes(m) && (rateLimitedModels.get(`groq:${m}`) || 0) <= now) {
+      candidates.push(m);
+    }
+  }
+  if (candidates.length === 0) candidates.push(...GROQ_WHISPER_MODELS);
 
   let lastErr = null;
   let sawRateLimit = false;
-  for (const model of models) {
+  for (const model of candidates) {
     const form = new FormData();
     form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "audio.wav");
     form.append("model", model);
@@ -280,6 +351,7 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
       body: form
     });
     if (resp.ok) {
+      cachedGroqWhisperModel = model;
       const json = await resp.json();
       const text = String(json?.text || "").trim();
       if (!text) return "";
@@ -291,13 +363,17 @@ async function transcribeWithGroq(audioBase64, sourceLang) {
     }
     const errText = await resp.text();
     console.warn("[Groq] Whisper error", resp.status, model, errText.slice(0, 260));
-    // Ignore benign "audio too short" errors as silence instead of failing the call
     if (resp.status === 400 && errText.toLowerCase().includes("too short")) {
       return "";
     }
     lastErr = new Error(`Groq Whisper (${resp.status}): ${errText.slice(0, 180)}`);
     if (resp.status === 401 || resp.status === 403) {
       throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
+    }
+    if (resp.status === 404 || errText.toLowerCase().includes("decommissioned") || errText.toLowerCase().includes("model_not_found")) {
+      if (cachedGroqWhisperModel === model) cachedGroqWhisperModel = null;
+      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 60 * 1000);
+      continue;
     }
     if (resp.status === 429) {
       sawRateLimit = true;
@@ -321,12 +397,22 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
   const targetDesc = LANG_DISPLAY_NAME[targetLang] || targetLang;
   const sourceDesc = LANG_DISPLAY_NAME[sourceLang] || sourceLang;
   const now = Date.now();
-  const models = GROQ_CHAT_MODELS.filter((m) => (rateLimitedModels.get(`groq:${m}`) || 0) <= now);
-  if (models.length === 0) models.push(...GROQ_CHAT_MODELS);
+
+  const discovered = await discoverGroqModels(false);
+  const candidates = [];
+  if (cachedGroqChatModel && (rateLimitedModels.get(`groq:${cachedGroqChatModel}`) || 0) <= now) {
+    candidates.push(cachedGroqChatModel);
+  }
+  for (const m of [...discovered.chat, ...GROQ_CHAT_MODELS]) {
+    if (!candidates.includes(m) && (rateLimitedModels.get(`groq:${m}`) || 0) <= now) {
+      candidates.push(m);
+    }
+  }
+  if (candidates.length === 0) candidates.push(...GROQ_CHAT_MODELS);
 
   let lastErr = null;
   let sawRateLimit = false;
-  for (const model of models) {
+  for (const model of candidates) {
     const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -350,6 +436,7 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
       })
     });
     if (resp.ok) {
+      cachedGroqChatModel = model;
       const json = await resp.json();
       const rawOut = String(json?.choices?.[0]?.message?.content || "").trim();
       return rawOut.replace(/^["'`]+|["'`]+$/g, "").trim();
@@ -359,6 +446,11 @@ async function translateTextWithGroq(text, sourceLang, targetLang) {
     lastErr = new Error(`Groq Chat (${resp.status}): ${errText.slice(0, 180)}`);
     if (resp.status === 401 || resp.status === 403) {
       throw new Error("Invalid GROQ_API_KEY on server. Check GROQ_API_KEY in Render → Environment.");
+    }
+    if (resp.status === 404 || errText.toLowerCase().includes("decommissioned") || errText.toLowerCase().includes("model_not_found")) {
+      if (cachedGroqChatModel === model) cachedGroqChatModel = null;
+      rateLimitedModels.set(`groq:${model}`, Date.now() + 60 * 60 * 1000);
+      continue;
     }
     if (resp.status === 429) {
       sawRateLimit = true;
@@ -665,11 +757,23 @@ app.get("/api/test-groq", async (_req, res) => {
     return res.status(400).json({ ok: false, error: "GROQ_API_KEY is not set in Render Environment." });
   }
   try {
+    const discovered = await discoverGroqModels(true);
     const t0 = Date.now();
     const out = await translateTextWithGroq("Hello, how are you?", "en", "hi");
-    res.json({ ok: true, latencyMs: Date.now() - t0, sampleTranslation: out });
+    res.json({
+      ok: true,
+      latencyMs: Date.now() - t0,
+      chatModel: cachedGroqChatModel,
+      whisperModels: discovered.whisper,
+      sampleTranslation: out
+    });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err?.message || String(err) });
+    res.status(500).json({
+      ok: false,
+      discoveredChatModels: groqModelsCache.chat,
+      discoveredWhisperModels: groqModelsCache.whisper,
+      error: err?.message || String(err)
+    });
   }
 });
 
